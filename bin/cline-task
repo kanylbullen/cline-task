@@ -120,7 +120,7 @@ key_info() {
   k=$(api_key) || return
   [ -n "$k" ] || return
   key=$(curl -fsS --max-time 20 -H "Authorization: Bearer $k" "$OR/key" 2>/dev/null |
-    jq -r '.data | [(.limit_remaining // "-"), (.limit // "-"), (.limit_reset // "-"), (.usage_daily // 0), (.byok_usage_daily // 0)] | @tsv' 2>/dev/null)
+    jq -r '.data | [(.limit_remaining // "-"), (.limit // "-"), (.limit_reset // "-"), (.usage_daily // 0), (.byok_usage_daily // 0), (.expires_at // "-")] | @tsv' 2>/dev/null)
   [ -n "$key" ] || return
   # The account's balance: a key without a limit still stops when it runs out,
   # and a large model then fails at once ("requires more credits").
@@ -133,10 +133,11 @@ quota_report() {
   local q rem lim reset day
   q=$(key_info)
   if [ -z "$q" ]; then echo "OpenRouter's key information could not be read."; return; fi
-  IFS=$'\t' read -r rem lim reset day byok credits <<<"$q"
+  IFS=$'\t' read -r rem lim reset day byok expires credits <<<"$q"
   echo "OpenRouter key (every client using the key counts, not only cline-task):"
   echo "  used today:  $(money "$day") from the credits, $(money "$byok") on your own provider keys (BYOK)"
   [ "$credits" != - ] && echo "  credits:     $(money "$credits") left on the account"
+  [ "$expires" != - ] && echo "  expires:     $(date -d "$expires" '+%Y-%m-%d' 2>/dev/null || echo "$expires")"
   if [ "$lim" = - ]; then echo "  limit:       none set on the key"
   else echo "  limit:       $(money "$lim")${reset:+ per $reset}, $(money "$rem") left"; fi
   [ -n "$BUDGET" ] && echo "cline-task budget: $(money "$(spent_today)") of $(money "$BUDGET") spent in the last 24 hours"
@@ -231,15 +232,20 @@ preflight() {
   local q credits
   q=$(key_info)
   if [ -n "$q" ]; then
-    remaining=$(cut -f1 <<<"$q") credits=$(cut -f6 <<<"$q")
+    remaining=$(cut -f1 <<<"$q") credits=$(cut -f7 <<<"$q")
+    # A key with an expiry stops working without warning; say so the week before.
+    exp=$(cut -f6 <<<"$q")
+    if [ "$exp" != - ] && left=$(( ($(date -d "$exp" +%s 2>/dev/null || echo 0) - $(date +%s)) / 86400 )) && [ "$left" -lt 7 ]; then
+      echo "cline-task: warning: the OpenRouter key expires in $left days ($exp)" >&2
+    fi
     [ "$remaining" != - ] && awk -v r="$remaining" 'BEGIN { exit !(r <= 0) }' &&
       die "the OpenRouter key's limit is used up; it resets $(cut -f3 <<<"$q")"
-    # Low credits only warn: with Bring Your Own Key the provider bills the
-    # tokens and OpenRouter takes little or nothing from the credits. Without it,
-    # a large model fails at once ("requires more credits"), and the key shows
-    # which it was: byok_usage stays 0 when the credits paid.
+    # Even with Bring Your Own Key, where the provider bills the tokens and
+    # OpenRouter charges nothing, OpenRouter refuses a request unless the credits
+    # cover its largest possible answer at list price: cline asks for up to
+    # 38,400 tokens, about $0.80 on Opus. Measured 2026-11-18.
     if [ "$credits" != - ] && awk -v c="$credits" 'BEGIN { exit !(c < 1) }'; then
-      echo "cline-task: warning: the OpenRouter account has $(money "$credits") of credits left. Fine if the key's workspace uses your own provider key (BYOK); otherwise a large model fails at once with \"requires more credits\" (cline-task -q shows which)" >&2
+      echo "cline-task: warning: the OpenRouter account has $(money "$credits") of credits. OpenRouter refuses a request the credits cannot cover at list price, even with your own provider key (BYOK), so a large model may fail at once with \"requires more credits\"" >&2
     fi
   else
     echo "cline-task: warning: could not read the OpenRouter key's limit; running without that check" >&2

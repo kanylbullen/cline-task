@@ -319,7 +319,7 @@ for l in "${lenses[@]}"; do
 done
 cost_of() { grep -m1 '^== cline-task' "$1" 2>/dev/null | grep -oE '\$[0-9.]+$'; }
 total=$(for f in "$out"/*.out; do cost_of "$f"; done | tr -d '$' | awk '{ t += $1 } END { printf "$%.2f", t }')
-[ ${#ok[@]} -gt 0 ] || die "no lens answered: ${failed[*]}"
+[ ${#ok[@]} -gt 0 ] || { echo "cline-review: no lens answered: ${failed[*]}" >&2; exit 3; }
 summary="lenses answered: ${ok[*]}${failed[*]:+ · failed: ${failed[*]}}"
 
 # --- the aggregation ----------------------------------------------------------------

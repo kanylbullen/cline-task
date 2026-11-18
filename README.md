@@ -86,10 +86,10 @@ Measured on cline 3.0.74, November 2026.
    so nothing the agent started outlives the receipt.
 6. **A run stopped by a hook exits 0**, and an error such as "requires more credits" goes to stderr.
    The scripts read the result line, stderr and the guard's own log instead of the exit code.
-7. **A key without a limit still runs dry.** When the account's credits are low, a large model fails
-   at once: it reserves room for its whole answer. With Bring Your Own Key the provider bills the
-   tokens instead, but only in the workspace where BYOK is set up; `cline-task -q` shows which way
-   today's spend went.
+7. **Bring Your Own Key still needs credits.** With BYOK the provider bills the tokens and OpenRouter
+   charges nothing, but it refuses a request unless the account's credits cover its largest possible
+   answer at list price: cline asks for up to 38,400 tokens, about $0.80 on Opus. Keep a few dollars
+   of credits; they are not spent. And BYOK applies only to keys allowed to use it.
 
 ## Reviews: the fleet
 
@@ -129,6 +129,8 @@ starts. A review with the default models is a few dollars; all on Haiku, about a
 - `cline-task -q` prints what the key has spent today, split into OpenRouter credits and your own
   provider keys (BYOK), the account's credits and the key's limit. With BYOK for Anthropic, Claude
   tokens are billed on your Anthropic account and OpenRouter only takes its fee.
+- The cost on each receipt is the model's list price, as cline computes it. With BYOK that is what
+  your Anthropic account is billed; OpenRouter's own charge shows in `-q`.
 - `cline-task -u 7` prints the last week's cost per model, from the ledger (`~/.cache/cline-task/ledger.tsv`).
 - `CLINE_TASK_BUDGET=5` in `~/.config/cline-task/config` makes cline-task refuse runs once it has
   spent $5 in 24 hours. `-B` runs one anyway.
