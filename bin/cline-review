@@ -76,7 +76,7 @@ short list of claims to check, not a verdict.
                    telemetry-observability, api-compatibility, documentation-dx.
                    "all" runs all eleven.
   -x FILE          context for every lens: what the project is, decisions not to
-                   report. Added to .cline-review/context.md at REF, if any.
+                   report. Repeatable; added to .cline-review/context.md at REF, if any.
   -a PREFIX        extra command a lens may run (repeatable), e.g. -a "npm test"
   -m MODEL         one model for every task, e.g. sonnet or haiku-low
                    (default: a model per lens, see below)
@@ -100,8 +100,9 @@ checked against CLINE_TASK_BUDGET. A review that would overrun it does not start
 
 Output: the aggregated report on stdout; every lens's report, prompt and
 receipt in $CLINE_TASK_HOME/<NAME>/ (default ~/.cache/cline-task).
-Exit codes: 0 all lenses and the aggregation answered · 2 bad invocation, or the review would be refused
-            3 some lens or the aggregation failed (the report says which)
+Exit codes: 0 all lenses and the aggregation answered · 2 bad invocation, or the review would be
+            refused; nothing ran · 3 a lens or the aggregation failed, no lens answered, or the
+            reports were too long to aggregate (the output says which)
 EOF
 }
 
@@ -152,8 +153,8 @@ EOF
 }
 
 # --- options ----------------------------------------------------------------------
-repo="" ref="" dbase="" lenses_arg="" ctx_file="" model_all="" agg_model="" name="" tmo=20m skip_agg=0
-extra=() lens_specs=()
+repo="" ref="" dbase="" lenses_arg="" model_all="" agg_model="" name="" tmo=20m skip_agg=0
+extra=() lens_specs=() ctx_files=()
 declare -A lens_model=()
 while getopts ":r:b:d:l:x:a:m:M:g:n:t:AVh" opt; do
   case $opt in
@@ -161,7 +162,7 @@ while getopts ":r:b:d:l:x:a:m:M:g:n:t:AVh" opt; do
     b) ref=$OPTARG ;;
     d) dbase=$OPTARG ;;
     l) lenses_arg=$OPTARG ;;
-    x) ctx_file=$OPTARG ;;
+    x) ctx_files+=("$OPTARG") ;;
     a) extra+=(-a "$OPTARG") ;; # cline-task checks the prefix itself
     m) model_all=$OPTARG ;;
     M) lens_specs+=("$OPTARG") ;;
@@ -238,10 +239,10 @@ else
 fi
 
 context=$(git -C "$repo" show "$ref_sha:.cline-review/context.md" 2>/dev/null || true)
-if [ -n "$ctx_file" ]; then
-  extra_ctx=$(cat -- "$ctx_file") || die "cannot read $ctx_file"
+for f in ${ctx_files[@]+"${ctx_files[@]}"}; do
+  extra_ctx=$(cat -- "$f") || die "cannot read $f"
   context=${context:+$context$'\n\n'}$extra_ctx
-fi
+done
 [ -n "${context//[[:space:]]/}" ] && target_text+=$'\n\n## About this project\n\n'$context
 
 # --- the models and the cost, before anything runs ---------------------------------
@@ -319,7 +320,12 @@ for l in "${lenses[@]}"; do
 done
 cost_of() { grep -m1 '^== cline-task' "$1" 2>/dev/null | grep -oE '\$[0-9.]+$'; }
 total=$(for f in "$out"/*.out; do cost_of "$f"; done | tr -d '$' | awk '{ t += $1 } END { printf "$%.2f", t }')
-[ ${#ok[@]} -gt 0 ] || { echo "cline-review: no lens answered: ${failed[*]}" >&2; exit 3; }
+if [ ${#ok[@]} = 0 ]; then
+  # Every lens ran and failed: money was spent, so this is a failure (3), not a refusal (2).
+  echo "cline-review: no lens answered: ${failed[*]}" >&2
+  echo "-- reports, prompts and receipts: $out"
+  exit 3
+fi
 summary="lenses answered: ${ok[*]}${failed[*]:+ · failed: ${failed[*]}}"
 
 # --- the aggregation ----------------------------------------------------------------
@@ -328,6 +334,7 @@ code=0
 if [ $skip_agg = 1 ]; then
   echo "== cline-review $name · $summary · $total"
   printf '%s\n' "$reports"
+  echo "-- reports, prompts and receipts: $out"
   exit $code
 fi
 { aggregate_text; printf '%s\n' "$reports"; } >"$out/aggregate.prompt"
@@ -335,6 +342,7 @@ if [ "$(wc -c <"$out/aggregate.prompt")" -gt 118000 ]; then
   echo "cline-review: the lens reports are too long to aggregate in one task; printing them as they are" >&2
   echo "== cline-review $name · $summary · $total"
   printf '%s\n' "$reports"
+  echo "-- reports, prompts and receipts: $out"
   exit 3
 fi
 "$cline_task" -r "$repo" -b "$ref_sha" -n "$name-aggregate" -t "$tmo" -m "$(model_of aggregate)" -R "$out/shared" \

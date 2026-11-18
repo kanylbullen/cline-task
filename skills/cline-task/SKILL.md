@@ -100,10 +100,11 @@ ${CLAUDE_PLUGIN_ROOT}/bin/cline-review -r /abs/path/to/repo -b origin/the-branch
   lenses, Sonnet on the rest, Opus on the aggregation. A review is a few dollars; `-m sonnet` or
   `-m haiku` makes it cheaper, `-M LENS=MODEL` and `-g MODEL` set single tasks.
 - A repository with its own fleet in `.github/review-team/reviewers/<lens>-reviewer.md` gets its own
-  lenses. Pass what the lenses cannot know with `-x FILE`.
+  lenses. Pass what the lenses cannot know with `-x FILE` (repeatable).
 - Before any lens starts, every model is checked and the estimated cost is held against the budget.
 - It takes a few minutes; run it in the background.
 - **The output is a list of claims, not a verdict.** Check every finding you report against the
   code.
 - Exit 0: every lens and the aggregation answered. Exit 2: bad invocation, or the review would be
-  refused. Exit 3: something failed, and the report says which.
+  refused. Exit 3: a task failed, no lens answered, or the reports were too long to aggregate; the output
+  says which.

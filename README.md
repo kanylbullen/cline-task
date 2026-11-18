@@ -159,7 +159,7 @@ cline-review -r REPO -b REF [options]
 
   -d BASE          review only the diff BASE...REF
   -l LENSES        comma-separated lenses, or "all" (default: the core five)
-  -x FILE          context for every lens
+  -x FILE          context for every lens (repeatable)
   -a PREFIX        extra command a lens may run
   -m MODEL         one model for every task; -M LENS=MODEL for one lens; -g MODEL the aggregation
   -n NAME          job name; -t TIME per task (default 20m); -A skip the aggregation
@@ -178,7 +178,8 @@ Exit codes of cline-task:
 | 124 | time limit |
 
 cline-review exits 0 when every lens and the aggregation answered, 2 on a bad invocation or a review
-that would be refused, and 3 when a task failed; the report says which.
+that would be refused (nothing ran), and 3 when a task failed, no lens answered, or the reports were
+too long to aggregate; the output says which and ends with the directory of every report.
 
 Settings, from the environment or as `KEY=VALUE` lines in `~/.config/cline-task/config`:
 `CLINE_TASK_MODEL` (default sonnet), `CLINE_TASK_BUDGET` (dollars per 24 hours, none by default),
