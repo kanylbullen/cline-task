@@ -49,7 +49,7 @@ is 0 only when nothing was denied and the answer is there.
 
 **A guard you can read.** `cline -y` approves every tool call: it edits any file, outside the
 working directory too, and runs any command. cline-task brings its own `PreToolUse` hook,
-[lib/guard](lib/guard), about 190 lines of bash, and refuses to run where cline would load code from
+[lib/guard](lib/guard), about 220 lines of bash, and refuses to run where cline would load code from
 the repository beside it.
 
 > [!WARNING]
