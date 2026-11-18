@@ -120,7 +120,7 @@ key_info() {
   k=$(api_key) || return
   [ -n "$k" ] || return
   key=$(curl -fsS --max-time 20 -H "Authorization: Bearer $k" "$OR/key" 2>/dev/null |
-    jq -r '.data | [(.limit_remaining // "-"), (.limit // "-"), (.limit_reset // "-"), (.usage_daily // 0)] | @tsv' 2>/dev/null)
+    jq -r '.data | [(.limit_remaining // "-"), (.limit // "-"), (.limit_reset // "-"), (.usage_daily // 0), (.byok_usage_daily // 0)] | @tsv' 2>/dev/null)
   [ -n "$key" ] || return
   # The account's balance: a key without a limit still stops when it runs out,
   # and a large model then fails at once ("requires more credits").
@@ -133,9 +133,9 @@ quota_report() {
   local q rem lim reset day
   q=$(key_info)
   if [ -z "$q" ]; then echo "OpenRouter's key information could not be read."; return; fi
-  IFS=$'\t' read -r rem lim reset day credits <<<"$q"
+  IFS=$'\t' read -r rem lim reset day byok credits <<<"$q"
   echo "OpenRouter key (every client using the key counts, not only cline-task):"
-  echo "  used today:  $(money "$day")"
+  echo "  used today:  $(money "$day") from the credits, $(money "$byok") on your own provider keys (BYOK)"
   [ "$credits" != - ] && echo "  credits:     $(money "$credits") left on the account"
   if [ "$lim" = - ]; then echo "  limit:       none set on the key"
   else echo "  limit:       $(money "$lim")${reset:+ per $reset}, $(money "$rem") left"; fi
@@ -231,16 +231,15 @@ preflight() {
   local q credits
   q=$(key_info)
   if [ -n "$q" ]; then
-    remaining=$(cut -f1 <<<"$q") credits=$(cut -f5 <<<"$q")
+    remaining=$(cut -f1 <<<"$q") credits=$(cut -f6 <<<"$q")
     [ "$remaining" != - ] && awk -v r="$remaining" 'BEGIN { exit !(r <= 0) }' &&
       die "the OpenRouter key's limit is used up; it resets $(cut -f3 <<<"$q")"
-    # What is left to spend is the smaller of the key's limit and the account's credits.
-    if [ "$credits" != - ]; then
-      [ "$remaining" = - ] || awk -v c="$credits" -v r="$remaining" 'BEGIN { exit !(c < r) }' && remaining=$credits
-      awk -v c="$credits" 'BEGIN { exit !(c <= 0) }' &&
-        die "the OpenRouter account has no credits left ($(money "$credits")); add credits at https://openrouter.ai/settings/credits"
-      awk -v c="$credits" 'BEGIN { exit !(c < 1) }' &&
-        echo "cline-task: warning: the OpenRouter account has $(money "$credits") left; a large model can fail at once with \"requires more credits\"" >&2
+    # Low credits only warn: with Bring Your Own Key the provider bills the
+    # tokens and OpenRouter takes little or nothing from the credits. Without it,
+    # a large model fails at once ("requires more credits"), and the key shows
+    # which it was: byok_usage stays 0 when the credits paid.
+    if [ "$credits" != - ] && awk -v c="$credits" 'BEGIN { exit !(c < 1) }'; then
+      echo "cline-task: warning: the OpenRouter account has $(money "$credits") of credits left. Fine if the key's workspace uses your own provider key (BYOK); otherwise a large model fails at once with \"requires more credits\" (cline-task -q shows which)" >&2
     fi
   else
     echo "cline-task: warning: could not read the OpenRouter key's limit; running without that check" >&2

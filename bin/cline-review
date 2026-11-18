@@ -274,7 +274,7 @@ money() { awk -v x="$1" 'BEGIN { printf "$%.2f", x }'; }
 note="${#tasks[@]} tasks, about $(money "$need") by earlier reviews"
 if [ "$remaining" != - ] && awk -v r="$remaining" -v n="$need" 'BEGIN { exit !(n > r) }'; then
   rm -rf -- "$out"
-  die "$note, and OpenRouter has $(money "$remaining") left to spend (the key's limit or the account's credits). Add credits, or pick cheaper models with -m/-M/-g or fewer lenses with -l"
+  die "$note, and the OpenRouter key's limit has $(money "$remaining") left. Pick cheaper models with -m/-M/-g, fewer lenses with -l, or raise the key's limit"
 fi
 if [ "$budget" != - ]; then
   if awk -v s="$spent" -v n="$need" -v b="$budget" 'BEGIN { exit !(s + n > b) }'; then
