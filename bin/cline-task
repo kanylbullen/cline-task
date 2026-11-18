@@ -376,8 +376,10 @@ repo_hooks() { # $1: a directory, or a repo and a commit
   # A symlinked .cline or .clinerules, or any entry under the hook and plugin
   # directories, the directories reached through symlinks too (-H).
   for p in .clinerules .cline; do [ -L "$1/$p" ] && echo "$p (a symlink)"; done
+  # The prefix is cut as a string, not a pattern: a path with | or [ in it must
+  # not turn this check into an empty answer.
   find -H "$1/.clinerules/hooks" "$1/.cline/hooks" "$1/.cline/plugins" -mindepth 0 -maxdepth 1 2>/dev/null |
-    sed "s|^$1/||" | head -n 3
+    while IFS= read -r p; do printf '%s\n' "${p#"$1"/}"; done | head -n 3
 }
 for d in Hooks Plugins; do
   [ -n "$(ls -A "$HOME/Documents/Cline/$d" 2>/dev/null)" ] &&
@@ -484,12 +486,46 @@ cp -- "$GUARD" "$cfg/hooks/PreToolUse" && chmod 755 "$cfg/hooks/PreToolUse" || d
 ( umask 077; K=$(api_key) jq -n '{openRouterApiKey: env.K}' >"$cfg/data/secrets.json" ) ||
   die "cannot write the run's key file"
 scope=""
-finished=0 cpid=""
+# One ledger line per run, failed and interrupted ones too: they were paid for.
+write_ledger() {
+  (
+    exec 9>>"$LEDGER"
+    flock -w 30 9 || exit 1
+    [ -s "$LEDGER" ] || printf 'time\tepoch\trun\tmodel\teffort\tmode\tsec\tin\tout\tcache_read\tcache_write\ttotal\tcost\texit\n' >&9
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+      "$(date +%Y-%m-%dT%H:%M:%S%z)" "$(date +%s)" "$run_id" "$model" "$effort" \
+      "$([ $write = 1 ] && echo write || echo read)" "$elapsed" "${tin:-0}" "${tout:-0}" "${tcr:-0}" "${tcw:-0}" \
+      "$tokens" "${cost:-0}" "$code" >&9
+  ) || echo "cline-task: warning: could not write to $LEDGER" >&2
+}
+# What the run spent so far, from cline's last usage event: for a run cut off
+# by the time limit or a signal, which has no result line.
+usage_so_far() {
+  local last
+  last=$(jq -c 'select(.type == "agent_event") | .event | select(.type == "usage")' "$logdir/events.jsonl" 2>/dev/null | tail -n 1)
+  [ -n "$last" ] || return
+  lu() { jq -r "(.$1 // 0)" <<<"$last" 2>/dev/null; }
+  tin=$(lu totalInputTokens) tout=$(lu totalOutputTokens) tcr=$(lu totalCacheReadTokens) tcw=$(lu totalCacheWriteTokens) cost=$(lu totalCost)
+  tokens=$(( ${tin:-0} + ${tout:-0} + ${tcr:-0} + ${tcw:-0} ))
+}
+finished=0 cpid="" started=0
 cleanup() {
-  [ -n "$cpid" ] && kill -TERM "$cpid" 2>/dev/null
+  trap '' INT TERM # a second signal must not cut the cleanup short
+  if [ -n "$cpid" ]; then
+    # The subshell execs the runner, so this reaches timeout (which passes it on
+    # to cline) or systemd-run; it gets a moment before the worktree goes.
+    kill -TERM "$cpid" 2>/dev/null
+    for _ in 1 2 3 4 5; do kill -0 "$cpid" 2>/dev/null || break; sleep 1; done
+  fi
   [ -n "$scope" ] && systemctl --user stop "$scope.scope" 2>/dev/null
   # cline copies the key into its provider settings as well.
   rm -rf -- "$cfg/data/secrets.json" "$cfg/data/settings" "$MODELS_CACHE.$$"
+  # An interrupted run still goes in the ledger, with what it spent.
+  if [ $finished = 0 ] && [ $started -gt 0 ]; then
+    elapsed=$(($(date +%s) - started)) code=130
+    usage_so_far
+    write_ledger
+  fi
   # An interrupted read task leaves nothing behind but its log.
   if [ $finished = 0 ] && [ $wt = 1 ] && [ $write = 0 ] && [ $keep = 0 ] && [ -d "$dir" ]; then
     git -C "$repo" worktree remove --force "$dir" 2>/dev/null
@@ -566,7 +602,7 @@ jq -n '$ARGS.positional' --args "${envv[@]}" >"$cfg/env" || die "cannot write th
 envv+=("GUARD_ENV=$cfg/env")
 envv+=("GUARD_MODE=$([ $write = 1 ] && echo write || echo read)" "GUARD_ROOT=$dir" "GUARD_READ=$read_dirs"
   "GUARD_DENY=$deny_dirs" "GUARD_ALLOW=$allow_lines" "GUARD_LOG=$logdir/denied.tsv")
-(cd "$dir" && "${runner[@]}" env -i "${envv[@]}" cline -c "$dir" --config "$cfg" --data-dir "$cfg/data" -P openrouter -m "$model" \
+(cd "$dir" && exec "${runner[@]}" env -i "${envv[@]}" cline -c "$dir" --config "$cfg" --data-dir "$cfg/data" -P openrouter -m "$model" \
   --thinking "$effort" --json -y --retries 3 "$full") >"$logdir/events.jsonl" 2>"$logdir/stderr" </dev/null &
 # In the background, so that INT or TERM reach the trap at once instead of after
 # cline returns; the trap's cleanup then stops the scope.
@@ -585,14 +621,8 @@ u() { field "(.aggregateUsage.$1 // .usage.$1 // 0)"; }
 tin=$(u inputTokens) tout=$(u outputTokens) tcr=$(u cacheReadTokens) tcw=$(u cacheWriteTokens) cost=$(u totalCost)
 # A run cut off by the time limit has no result line, but it was paid for: take
 # the running totals from cline's last usage event instead.
-if [ -z "$result" ]; then
-  last=$(jq -c 'select(.type == "agent_event") | .event | select(.type == "usage")' "$logdir/events.jsonl" 2>/dev/null | tail -n 1)
-  if [ -n "$last" ]; then
-    lu() { jq -r "(.$1 // 0)" <<<"$last" 2>/dev/null; }
-    tin=$(lu totalInputTokens) tout=$(lu totalOutputTokens) tcr=$(lu totalCacheReadTokens) tcw=$(lu totalCacheWriteTokens) cost=$(lu totalCost)
-  fi
-fi
 tokens=$(( ${tin:-0} + ${tout:-0} + ${tcr:-0} + ${tcw:-0} ))
+[ -z "$result" ] && usage_so_far
 # cline writes its error as a JSON line on stderr; a failed run's text says it too.
 err=$(grep -h '^{' "$logdir/stderr" "$logdir/events.jsonl" 2>/dev/null | jq -r 'select(.type == "error") | .message // empty' 2>/dev/null | tail -n 1)
 [ -z "$err" ] && [ "$finish" = error ] && err=$response
@@ -652,16 +682,7 @@ elif [ -z "${response//[[:space:]]/}" ]; then code=5 why="empty answer"
 fi
 
 # --- the ledger ------------------------------------------------------------------------
-{
-  exec 9>>"$LEDGER"
-  flock -w 30 9 || exit 1
-  [ -s "$LEDGER" ] || printf 'time\tepoch\trun\tmodel\teffort\tmode\tsec\tin\tout\tcache_read\tcache_write\ttotal\tcost\texit\n' >&9
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-    "$(date +%Y-%m-%dT%H:%M:%S%z)" "$(date +%s)" "$run_id" "$model" "$effort" \
-    "$([ $write = 1 ] && echo write || echo read)" "$elapsed" "${tin:-0}" "${tout:-0}" "${tcr:-0}" "${tcw:-0}" \
-    "$tokens" "${cost:-0}" "$code" >&9
-} || echo "cline-task: warning: could not write to $LEDGER" >&2
-
+write_ledger
 cat <<EOF
 == cline-task $name · $model ($effort) · ${elapsed}s · $tokens tokens · $(money "${cost:-0}")
 directory: $where

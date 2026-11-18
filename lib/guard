@@ -181,7 +181,7 @@ case $tool in
           -*)
             case $w in */* | *..* | *"~"*) ;; *) continue ;; esac
             [ ${#w} -le 300 ] || soft "option too long: $c"
-            for ((j = 2; j < ${#w}; j++)); do
+            for ((j = 1; j < ${#w}; j++)); do
               t=${w:j}
               [[ $t == "~"* ]] && t=$HOME${t#"~"}
               within "$t" read || soft "commands may not reach outside the working directory: $c"

@@ -233,7 +233,11 @@ mkdir -p "$LOG_ROOT" && mkdir "$out" 2>/dev/null || die "cannot create $out (doe
 # Until the lenses start, a failure leaves nothing behind; once they run, an
 # interruption stops them, so no task keeps spending after the review is gone.
 started=0 pids=()
-on_exit() { [ $started = 1 ] || rm -rf -- "$out"; }
+on_exit() {
+  # A failure while lenses run (a missing lens file, say) stops the ones started.
+  [ ${#pids[@]} -gt 0 ] && kill -TERM "${pids[@]}" 2>/dev/null
+  [ $started = 1 ] || rm -rf -- "$out"
+}
 on_signal() {
   [ ${#pids[@]} -gt 0 ] && kill -TERM "${pids[@]}" 2>/dev/null
   wait 2>/dev/null
@@ -248,7 +252,10 @@ mkdir "$out/shared"
 for r in "$ref" "$dbase"; do
   rem=${r%%/*}
   if [ -n "$r" ] && [ "$rem" != "$r" ] && git -C "$repo" remote | grep -Fqx -- "$rem"; then
-    timeout 300 git -C "$repo" fetch -q -- "$rem" || die "git fetch $rem failed"
+    # The same lock as cline-task's, so two fetches in one repository queue.
+    common=$(cd "$repo" && cd "$(git rev-parse --git-common-dir)" && pwd -P)
+    ( exec 8>"$LOG_ROOT/.git-$(printf %s "$common" | cksum | cut -d' ' -f1).lock"
+      flock -w 600 8 && timeout 300 git -C "$repo" fetch -q -- "$rem" ) || die "git fetch $rem failed"
   fi
 done
 ref_sha=$(git -C "$repo" rev-parse --verify -q "$ref^{commit}") || die "cannot find $ref in $repo"
