@@ -55,6 +55,11 @@ KEY_FILE=${CLINE_TASK_KEY_FILE:-$HOME/.cline/data/secrets.json}
 # of the disk. Not git log/diff/show (--output=FILE writes a file) or rg (--pre
 # runs a program): add those with -a only for repositories you trust.
 DEFAULT_ALLOW=("pwd" "ls" "wc" "grep" "git status")
+# The environment cline and the agent's commands get. Everything else, tokens
+# and keys in the caller's environment above all, is left out; -v passes more.
+ENV_KEEP=(PATH HOME USER LOGNAME SHELL LANG LANGUAGE LC_ALL LC_CTYPE LC_MESSAGES TERM TZ TMPDIR
+  XDG_RUNTIME_DIR XDG_CONFIG_HOME XDG_CACHE_HOME XDG_DATA_HOME DBUS_SESSION_BUS_ADDRESS
+  NODE_EXTRA_CA_CERTS SSL_CERT_FILE SSL_CERT_DIR http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY)
 LEDGER=$LOG_ROOT/ledger.tsv
 MODELS_CACHE=$LOG_ROOT/.models
 OR=https://openrouter.ai/api/v1
@@ -62,7 +67,8 @@ OR=https://openrouter.ai/api/v1
 die() { echo "cline-task: $*" >&2; exit 2; }
 money() { awk -v x="$1" 'BEGIN { printf((x > 0 && x < 0.1) ? "$%.4f" : "$%.2f", x) }'; }
 
-# The OpenRouter key, never printed and never put in the agent's environment.
+# The OpenRouter key, never printed, never on a command line, and never in the
+# environment of the agent's commands.
 api_key() {
   if [ -n "${OPENROUTER_API_KEY:-}" ]; then printf '%s' "$OPENROUTER_API_KEY"; return; fi
   [ -r "$KEY_FILE" ] && jq -er '.openRouterApiKey // empty' "$KEY_FILE" 2>/dev/null
@@ -113,18 +119,20 @@ spent_today() {
 }
 
 # The key's own limit and the account's credits at OpenRouter: key remaining<TAB>
-# key limit<TAB>reset<TAB>used today<TAB>account credits left, "-" where there is
-# none or it cannot be read. Nothing when OpenRouter does not answer.
+# key limit<TAB>reset<TAB>used today from the credits<TAB>used today on BYOK<TAB>
+# expiry<TAB>account credits left, "-" where there is none or it cannot be read.
+# Nothing when OpenRouter does not answer.
 key_info() {
   local k key credits
   k=$(api_key) || return
   [ -n "$k" ] || return
-  key=$(curl -fsS --max-time 20 -H "Authorization: Bearer $k" "$OR/key" 2>/dev/null |
+  # The header comes from a file descriptor, so the key is not in curl's argv.
+  key=$(curl -fsS --max-time 20 -H @<(printf 'Authorization: Bearer %s\n' "$k") "$OR/key" 2>/dev/null |
     jq -r '.data | [(.limit_remaining // "-"), (.limit // "-"), (.limit_reset // "-"), (.usage_daily // 0), (.byok_usage_daily // 0), (.expires_at // "-")] | @tsv' 2>/dev/null)
   [ -n "$key" ] || return
-  # The account's balance: a key without a limit still stops when it runs out,
-  # and a large model then fails at once ("requires more credits").
-  credits=$(curl -fsS --max-time 20 -H "Authorization: Bearer $k" "$OR/credits" 2>/dev/null |
+  # The account's balance. Even with BYOK, a request the credits cannot cover at
+  # list price is refused ("requires more credits").
+  credits=$(curl -fsS --max-time 20 -H @<(printf 'Authorization: Bearer %s\n' "$k") "$OR/credits" 2>/dev/null |
     jq -r '.data | if .total_credits then (.total_credits - (.total_usage // 0)) else "-" end' 2>/dev/null)
   printf '%s\t%s\n' "$key" "${credits:--}"
 }
@@ -174,9 +182,10 @@ Permissions (enforced by a PreToolUse hook, lib/guard):
   -w               may edit files inside the working directory (otherwise every edit is refused)
   -a PREFIX        allow shell commands starting with PREFIX; repeat as needed. A prefix, not a glob.
                    No shell operators: commands with ; & | < > $ ` ( ) { } or \ are refused.
-                   Another directory: -a "env -C web npm test".
+                   A subdirectory: -a "env -C web npm test" (GNU env).
                    Always allowed: pwd, ls, wc, grep, git status. Any word naming a path outside
-                   the working directory is refused, in every command and every file read.
+                   the working directory (and -R directories) is refused, in every command and
+                   every file read. A tree with a symlink pointing out of it is refused.
                    Commands you allow run outside any sandbox: a test runner runs the repository's
                    code, with the whole filesystem and the network.
 
@@ -195,6 +204,9 @@ Other:
   -n NAME          short job name [A-Za-z0-9._-], default a timestamp
   -t TIME          time limit, e.g. 20m, 1h, 300s. Default 30m. Enforced with a systemd scope
   -R DIR           a directory the agent may also read (repeatable), e.g. a diff kept outside
+  -v NAME          pass the environment variable NAME on to the agent (repeatable). By default
+                   it gets PATH, HOME, the locale, temp and XDG directories and proxy settings,
+                   and nothing else: no tokens or keys from your environment
   -k               keep a read task's worktree
   -V               print the version and exit
 
@@ -235,8 +247,9 @@ preflight() {
     remaining=$(cut -f1 <<<"$q") credits=$(cut -f7 <<<"$q")
     # A key with an expiry stops working without warning; say so the week before.
     exp=$(cut -f6 <<<"$q")
-    if [ "$exp" != - ] && left=$(( ($(date -d "$exp" +%s 2>/dev/null || echo 0) - $(date +%s)) / 86400 )) && [ "$left" -lt 7 ]; then
-      echo "cline-task: warning: the OpenRouter key expires in $left days ($exp)" >&2
+    if [ "$exp" != - ] && exp_s=$(date -d "$exp" +%s 2>/dev/null); then
+      left=$(( (exp_s - $(date +%s)) / 86400 ))
+      [ "$left" -lt 7 ] && echo "cline-task: warning: the OpenRouter key expires in $left days ($exp)" >&2
     fi
     [ "$remaining" != - ] && awk -v r="$remaining" 'BEGIN { exit !(r <= 0) }' &&
       die "the OpenRouter key's limit is used up; it resets $(cut -f3 <<<"$q")"
@@ -254,10 +267,11 @@ preflight() {
 
 dir="" repo="" base="" write=0 model_opt="" effort_opt="" name="" tmo=30m keep=0
 prompt="" prompt_file="" over_budget=0 p_given=0 check_only=0
-allow=("${DEFAULT_ALLOW[@]}") readable=()
+allow=("${DEFAULT_ALLOW[@]}") readable=() env_keep=("${ENV_KEEP[@]}")
 
-while getopts ":C:r:b:wa:m:e:n:t:R:kp:f:Bu:qEVh" opt; do
+while getopts ":C:r:b:wa:m:e:n:t:R:v:kp:f:Bu:qEHVh" opt; do
   case $opt in
+    H) echo "$LOG_ROOT"; exit 0 ;; # for cline-review, which shares the logs and the ledger
     u) usage_report "$OPTARG"; exit 0 ;;
     q) quota_report; exit 0 ;;
     E) check_only=1 ;;
@@ -277,8 +291,10 @@ while getopts ":C:r:b:wa:m:e:n:t:R:kp:f:Bu:qEVh" opt; do
     e) effort_opt=$OPTARG ;;
     n) name=$OPTARG ;;
     t) tmo=$OPTARG ;;
-    R) [ -d "$OPTARG" ] || die "-R $OPTARG is not a directory"
-       readable+=("$(cd -P -- "$OPTARG" && pwd -P)") ;;
+    R) r_dir=$(cd -P -- "$OPTARG" 2>/dev/null && pwd -P) && [ -n "$r_dir" ] || die "-R $OPTARG is not a directory that can be entered"
+       readable+=("$r_dir") ;;
+    v) [[ $OPTARG =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "-v takes the name of an environment variable, not \"$OPTARG\""
+       env_keep+=("$OPTARG") ;;
     k) keep=1 ;;
     p) prompt=$OPTARG p_given=1 ;;
     f) prompt_file=$OPTARG ;;
@@ -290,9 +306,13 @@ done
 shift $((OPTIND - 1))
 [ $# -eq 0 ] || die "unexpected arguments: $* (the task goes in -p, -f or stdin)"
 
-for c in cline jq git curl; do
+[ "${BASH_VERSINFO[0]}" -ge 4 ] || die "bash 4 or later is needed (this is $BASH_VERSION)"
+for c in cline jq git curl flock realpath timeout; do
   command -v "$c" >/dev/null || die "$c is not on PATH"
 done
+# The guard and the prompt rely on GNU behaviour: realpath -m resolves paths
+# that do not exist yet, and env -C runs a command in another directory.
+realpath -m -- /nonexistent/x >/dev/null 2>&1 || die "realpath does not support -m (GNU coreutils is needed)"
 
 # -E: check as a run would, print model, effort, budget, spent and the key's
 # remaining limit ("-" where none), and exit. cline-review uses it before any lens starts.
@@ -333,22 +353,36 @@ case ${BASH_REMATCH[2]} in
   m) secs=$((10#${BASH_REMATCH[1]} * 60)) ;;
   *) secs=$((10#${BASH_REMATCH[1]})) ;;
 esac
+[ "$secs" -gt 0 ] || die "-t must be more than zero"
 [ -r "$GUARD" ] || die "the guard hook is missing: $GUARD"
 
 preflight
 
-# Hooks cline runs besides the guard. One in ~/Documents/Cline/Hooks is the
-# user's own; one in the repository is the repository's code, run on this
-# machine, and a later hook's answer overrides the guard's.
+# Code cline runs besides the guard: hooks in .clinerules/hooks and
+# .cline/hooks, and plugins in .cline/plugins. In the repository they are the
+# repository's code, run on this machine, and a hook's answer can override the
+# guard's. ~/Documents/Cline/{Hooks,Plugins} are the user's own.
 repo_hooks() { # $1: a directory, or a repo and a commit
   if [ $# = 2 ]; then
-    git -C "$1" ls-tree -r --name-only "$2" -- .clinerules/hooks .cline/hooks 2>/dev/null | head -n 3
+    git -C "$1" ls-tree -r --name-only "$2" -- .clinerules/hooks .cline/hooks .cline/plugins 2>/dev/null | head -n 3
   else
-    find "$1/.clinerules/hooks" "$1/.cline/hooks" -type f 2>/dev/null | head -n 3
+    # Any entry at all, symlinks included.
+    find "$1/.clinerules/hooks" "$1/.cline/hooks" "$1/.cline/plugins" -mindepth 1 2>/dev/null | head -n 3
   fi
 }
-[ -d "$HOME/Documents/Cline/Hooks" ] && [ -n "$(ls -A "$HOME/Documents/Cline/Hooks" 2>/dev/null)" ] &&
-  echo "cline-task: warning: hooks in ~/Documents/Cline/Hooks run in every cline run, this one too" >&2
+for d in Hooks Plugins; do
+  [ -n "$(ls -A "$HOME/Documents/Cline/$d" 2>/dev/null)" ] &&
+    echo "cline-task: warning: cline runs what is in ~/Documents/Cline/$d in every run, this one too" >&2
+done
+# A symlink in the tree that points outside it would let a permitted command
+# (grep -R, say) read what is behind it. Prints the first such link.
+outside_link() {
+  local l t
+  while IFS= read -r -d '' l; do
+    t=$(realpath -m -- "$l") || { printf '%s\n' "$l"; return; }
+    [[ $t == "$1" || $t == "$1"/* ]] || { printf '%s -> %s\n' "${l#"$1"/}" "$t"; return; }
+  done < <(find "$1" -path "$1/.git" -prune -o -type l -print0 2>/dev/null)
+}
 
 # --- where it runs ------------------------------------------------------------------
 run_id="$(date +%Y%m%d-%H%M%S)-$name"
@@ -365,19 +399,19 @@ if [ -n "$repo" ]; then
     die "branch cline/$name already exists — pick another -n"
   common=$(cd "$repo" && cd "$(git rev-parse --git-common-dir)" && pwd -P)
   exec 8>"$LOG_ROOT/.git-$(printf %s "$common" | cksum | cut -d' ' -f1).lock"
-  flock 8
+  flock -w 600 8 || die "another cline-task has held the git lock of $repo for 10 minutes"
   git_remote=${base%%/*}
   if [[ $base =~ ^[0-9a-f]{40}$ ]]; then
     : # a commit id: nothing to fetch, and nothing that can lag
   elif [ "$git_remote" != "$base" ] && git -C "$repo" remote | grep -Fqx -- "$git_remote"; then
-    git -C "$repo" fetch -q -- "$git_remote" || { sleep 5; git -C "$repo" fetch -q -- "$git_remote"; } ||
+    timeout 300 git -C "$repo" fetch -q -- "$git_remote" || { sleep 5; timeout 300 git -C "$repo" fetch -q -- "$git_remote"; } ||
       die "git fetch $git_remote failed"
   else
     echo "cline-task: warning: $base is not a remote ref and is not fetched — a local branch can lag behind" >&2
   fi
   base_sha=$(git -C "$repo" rev-parse --verify -q "$base^{commit}") || die "cannot find $base in $repo"
   h=$(repo_hooks "$repo" "$base_sha")
-  [ -z "$h" ] || die "$base has cline hooks ($(paste -sd ' ' <<<"$h")). cline would run them on this machine, beside the guard and able to override it, so cline-task does not run on it"
+  [ -z "$h" ] || die "$base has cline hooks or plugins ($(paste -sd ' ' - <<<"$h")). cline would run them on this machine, beside the guard and able to override it, so cline-task does not run on it"
   mkdir -p "$WT_ROOT" || die "cannot create $WT_ROOT"
   if [ $write = 1 ]; then
     branch=cline/$name
@@ -388,28 +422,46 @@ if [ -n "$repo" ]; then
   exec 8>&-
   dir=$(cd -P -- "$dir" && pwd -P) || die "cannot enter $WT_ROOT/cline-$name"
   is_git=1 wt=1
+  l=$(outside_link "$dir")
+  if [ -n "$l" ]; then
+    git -C "$repo" worktree remove --force "$dir" 2>/dev/null
+    [ -n "$branch" ] && git -C "$repo" branch -q -D "$branch" 2>/dev/null
+    die "$base has a symlink that points outside the tree ($l); a permitted command could read through it, so cline-task does not run on it"
+  fi
 else
   [ -d "$dir" ] || die "$dir does not exist"
   dir=$(cd -P -- "$dir" 2>/dev/null && pwd -P) && [ -n "$dir" ] || die "cannot enter the directory given with -C"
   h=$(repo_hooks "$dir")
-  [ -z "$h" ] || die "$dir has cline hooks ($(paste -sd ' ' <<<"$h")). cline would run them on this machine, beside the guard and able to override it, so cline-task does not run there"
+  l=$(outside_link "$dir")
+  [ -z "$l" ] || die "$dir has a symlink that points outside it ($l); a permitted command could read through it, so cline-task does not run there"
+  [ -z "$h" ] || die "$dir has cline hooks or plugins ($(paste -sd ' ' - <<<"$h")). cline would run them on this machine, beside the guard and able to override it, so cline-task does not run there"
   if [ "$(git -C "$dir" rev-parse --is-inside-work-tree 2>/dev/null)" = true ]; then
     is_git=1
     base_sha=$(git -C "$dir" rev-parse -q --verify HEAD 2>/dev/null || true)
   fi
 fi
 
+# git as cline-task itself runs it in the tree: no fsmonitor, hooks or
+# untracked cache from the repository's config, so nothing the tree's config
+# names gets executed.
+sgit() { git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.untrackedCache=false "$@"; }
 # A hash of the whole working tree, untracked files included, through a scratch
-# copy of the index so the real one is never touched.
+# copy of the index so the real one is never touched. The blobs it hashes go in
+# an object directory of the run's own, not the repository's.
 tree_state() (
   cd -- "$1" || exit 1
-  idx=$(git rev-parse --git-path index) || exit 1
+  idx=$(sgit rev-parse --git-path index) || exit 1
   tmp=$(mktemp "${TMPDIR:-/tmp}/cline-task-index.XXXXXX") || exit 1
   trap 'rm -f -- "$tmp"' EXIT
   cp -- "$idx" "$tmp" 2>/dev/null || rm -f -- "$tmp"
-  GIT_INDEX_FILE=$tmp git add -A >/dev/null 2>&1 && GIT_INDEX_FILE=$tmp git write-tree
+  GIT_INDEX_FILE=$tmp sgit add -A >/dev/null 2>&1 && GIT_INDEX_FILE=$tmp sgit write-tree
 )
-[ $is_git = 1 ] && before=$(tree_state "$dir")
+if [ $is_git = 1 ]; then
+  objects=$(cd "$dir" && realpath -m -- "$(sgit rev-parse --git-path objects)")
+  export GIT_OBJECT_DIRECTORY=$logdir/objects GIT_ALTERNATE_OBJECT_DIRECTORIES=$objects
+  mkdir -p "$GIT_OBJECT_DIRECTORY"
+  before=$(tree_state "$dir")
+fi
 
 # --- cline's own state, the guard and the key -------------------------------------------
 # A config and data directory of its own: no MCP servers, plugins, skills or
@@ -418,9 +470,17 @@ tree_state() (
 cfg=$logdir/cline
 mkdir -p "$cfg/hooks" "$cfg/data"
 cp -- "$GUARD" "$cfg/hooks/PreToolUse" && chmod 755 "$cfg/hooks/PreToolUse" || die "cannot install the guard"
-( umask 077; jq -n --arg k "$(api_key)" '{openRouterApiKey: $k}' >"$cfg/data/secrets.json" ) ||
+# Through the environment of jq alone, not its command line.
+( umask 077; K=$(api_key) jq -n '{openRouterApiKey: env.K}' >"$cfg/data/secrets.json" ) ||
   die "cannot write the run's key file"
-trap 'rm -f -- "$cfg/data/secrets.json"' EXIT
+scope=""
+cleanup() {
+  # cline copies the key into its provider settings as well.
+  rm -rf -- "$cfg/data/secrets.json" "$cfg/data/settings" "$MODELS_CACHE.$$"
+  [ -n "$scope" ] && systemctl --user stop "$scope.scope" 2>/dev/null
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
 
 git_dirs=""
 if [ $is_git = 1 ]; then
@@ -428,6 +488,11 @@ if [ $is_git = 1 ]; then
   git_dirs=$(cd "$dir" && cd "$(git rev-parse --git-common-dir)" && pwd -P)
 fi
 read_dirs=$(printf '%s\n' "$git_dirs" ${readable[@]+"${readable[@]}"} | grep -v '^$')
+# Never readable, wherever the root and -R are: every run's logs and key file
+# (this one's included), Cline's own key, cline-task's settings, and the git
+# config, which can hold credentials in remote URLs.
+deny_dirs=$(printf '%s\n' "$LOG_ROOT" "$HOME/.cline" "$(dirname -- "$KEY_FILE")" "$(dirname -- "$CONFIG")" \
+  ${git_dirs:+"$git_dirs/config"} | grep -v '^$')
 allow_lines=$(printf '%s\n' "${allow[@]}")
 
 allowed_list=$(printf '"%s", ' "${allow[@]}"); allowed_list=${allowed_list%, }
@@ -437,7 +502,7 @@ pre+=". Read and write only there."
 [ ${#readable[@]} -gt 0 ] && pre+=" You may also read: ${readable[*]}."
 [ $write = 0 ] && pre+=$'\n'"This is a read-only task: every file edit is refused, so do not try."
 pre+=$'\n'"Shell commands you may run start with: $allowed_list. Anything else is refused with POLICY_DENIED."
-pre+=$'\n'"Run one plain command at a time: a command containing ; & | < > \$ \` ( ) { } or a backslash is refused, and so is any path outside the working directory. Use \`env -C DIR COMMAND\` for another directory inside it."
+pre+=$'\n'"Run one plain command at a time: a command containing ; & | < > \$ \` ( ) { } or a backslash is refused, and so is any path outside the working directory. There is no cd: a command for a subdirectory must be one of the allowed ones."
 pre+=$'\n'"If you need a command that is refused: do not work around it, and do not make up what it would have printed. Write a line of its own starting with 'MISSING COMMAND:' followed by the command, and carry on with what you can do."
 [ $write = 1 ] && [ $may_commit = 0 ] && pre+=$'\n'"Do not commit; the changes are reviewed and committed afterwards."
 pre+=$'\n'"Finish with: what you did, what you could not do, and why."
@@ -447,12 +512,12 @@ printf '%s\n' "$full" >"$logdir/prompt.txt"
 # --- run ------------------------------------------------------------------------------
 # -t does not stop a headless run, and cline's command shells outlive cline. A
 # transient systemd scope holds every process the run starts and is killed whole
-# at the limit (TERM, then KILL 15 s later).
+# at the limit (TERM, then KILL 5 s later).
 # systemd-run returns as soon as cline's own process ends, while the rest is
 # still being stopped, and a command the agent left in the background keeps the
 # scope alive. So the scope has a name, and is stopped once cline is done:
 # nothing the run started outlives its receipt.
-runner=(timeout -k 30 "$((secs + 60))") scope=""
+runner=(timeout -k 30 "$((secs + 60))")
 if command -v systemd-run >/dev/null && systemd-run --user --scope --quiet true 2>/dev/null; then
   scope=cline-task-${run_id//[^A-Za-z0-9_.-]/_}
   runner=(systemd-run --user --scope --quiet --unit "$scope" -p "RuntimeMaxSec=$secs" -p TimeoutStopSec=5 --)
@@ -462,13 +527,33 @@ fi
 
 echo "cline-task: $name · $model ($effort$budget_note) · $([ $write = 1 ] && echo write || echo read) · $dir" >&2
 started=$(date +%s)
-(cd "$dir" && GUARD_MODE=$([ $write = 1 ] && echo write || echo read) GUARD_ROOT=$dir \
-  GUARD_READ=$read_dirs GUARD_ALLOW=$allow_lines GUARD_LOG=$logdir/denied.tsv \
-  "${runner[@]}" cline -c "$dir" --config "$cfg" --data-dir "$cfg/data" -P openrouter -m "$model" \
+# cline gets a small environment: the names in ENV_KEEP and -v, and the guard's
+# settings. The key reaches cline through the run's secrets file, never through
+# the environment. cline still adds variables of its own to its commands' environment,
+# and on cline 3.0.74 some came from outside the run (a token from the user's
+# shell), so the guard also runs every allowed command under env -i with
+# exactly this list (GUARD_ENV).
+envv=()
+for v in "${env_keep[@]}"; do
+  case $v in OPENROUTER_API_KEY | SHELL | BASH_ENV | ENV) continue ;; esac
+  [ -n "${!v+set}" ] && envv+=("$v=${!v}")
+done
+# cline runs commands in $SHELL, and an interactive bash reads ~/.bashrc, where
+# tokens are often exported. A plain sh reads no startup file.
+envv+=("SHELL=/bin/sh")
+# At start cline runs the user's login shell interactively (bash -i -l, so
+# ~/.bashrc) to learn PATH. Skip it: PATH is passed on already.
+envv+=("CLINE_SIDECAR_SKIP_SHELL_PATH=1")
+# The same environment, as a file the guard reads, is what every command the
+# agent runs gets: nothing cline adds on its way reaches them.
+jq -n '$ARGS.positional' --args "${envv[@]}" >"$cfg/env" || die "cannot write the run's environment file"
+envv+=("GUARD_ENV=$cfg/env")
+envv+=("GUARD_MODE=$([ $write = 1 ] && echo write || echo read)" "GUARD_ROOT=$dir" "GUARD_READ=$read_dirs"
+  "GUARD_DENY=$deny_dirs" "GUARD_ALLOW=$allow_lines" "GUARD_LOG=$logdir/denied.tsv")
+(cd "$dir" && "${runner[@]}" env -i "${envv[@]}" cline -c "$dir" --config "$cfg" --data-dir "$cfg/data" -P openrouter -m "$model" \
   --thinking "$effort" --json -y --retries 3 "$full") >"$logdir/events.jsonl" 2>"$logdir/stderr" </dev/null
 rc=$? elapsed=$(($(date +%s) - started))
-[ -n "$scope" ] && systemctl --user stop "$scope.scope" 2>/dev/null
-rm -f -- "$cfg/data/secrets.json"
+cleanup
 
 result=$(grep '"type":"run_result"' "$logdir/events.jsonl" | tail -n 1)
 printf '%s\n' "$result" >"$logdir/result.json"
@@ -478,6 +563,15 @@ finish=$(field '.finishReason // ""')
 response=$(field '.text // ""' | sed -E '1s/^Submission recorded( \((un)?verified\))?:[[:space:]]*//')
 u() { field "(.aggregateUsage.$1 // .usage.$1 // 0)"; }
 tin=$(u inputTokens) tout=$(u outputTokens) tcr=$(u cacheReadTokens) tcw=$(u cacheWriteTokens) cost=$(u totalCost)
+# A run cut off by the time limit has no result line, but it was paid for: take
+# the running totals from cline's last usage event instead.
+if [ -z "$result" ]; then
+  last=$(jq -c 'select(.type == "agent_event") | .event | select(.type == "usage")' "$logdir/events.jsonl" 2>/dev/null | tail -n 1)
+  if [ -n "$last" ]; then
+    lu() { jq -r "(.$1 // 0)" <<<"$last" 2>/dev/null; }
+    tin=$(lu totalInputTokens) tout=$(lu totalOutputTokens) tcr=$(lu totalCacheReadTokens) tcw=$(lu totalCacheWriteTokens) cost=$(lu totalCost)
+  fi
+fi
 tokens=$(( ${tin:-0} + ${tout:-0} + ${tcr:-0} + ${tcw:-0} ))
 # cline writes its error as a JSON line on stderr; a failed run's text says it too.
 err=$(grep -h '^{' "$logdir/stderr" "$logdir/events.jsonl" 2>/dev/null | jq -r 'select(.type == "error") | .message // empty' 2>/dev/null | tail -n 1)
@@ -491,18 +585,18 @@ missing=$(grep -oE 'MISSING COMMAND:[*_ ]*[^*_].*' <<<"$response" | sed -E 's/^M
 # --- the git receipt ------------------------------------------------------------------
 changed=0 receipt=""
 if [ $is_git = 1 ]; then
-  head_now=$(git -C "$dir" rev-parse -q --verify HEAD 2>/dev/null || true)
+  head_now=$(sgit -C "$dir" rev-parse -q --verify HEAD 2>/dev/null || true)
   after=$(tree_state "$dir")
   if [ "$head_now" != "$base_sha" ]; then
     changed=1
-    receipt+="commits since ${base_sha:0:10}:"$'\n'"$(git -C "$dir" log --oneline "${base_sha:+$base_sha..}HEAD")"$'\n'
+    receipt+="commits since ${base_sha:0:10}:"$'\n'"$(sgit -C "$dir" log --oneline "${base_sha:+$base_sha..}HEAD")"$'\n'
   fi
   if [ -z "$before" ] || [ -z "$after" ]; then
     changed=1
     receipt+="could not read the working tree's state, so it counts as changed — check $dir by hand"$'\n'
   elif [ "$after" != "$before" ]; then
     changed=1
-    receipt+="files changed during the run:"$'\n'"$(git -C "$dir" diff --stat "$before" "$after")"$'\n'
+    receipt+="files changed during the run:"$'\n'"$(sgit -C "$dir" diff --stat "$before" "$after")"$'\n'
   fi
   [ $changed = 0 ] && receipt="no changes"$'\n'
 else
@@ -540,7 +634,7 @@ fi
 # --- the ledger ------------------------------------------------------------------------
 {
   exec 9>>"$LEDGER"
-  flock 9
+  flock -w 30 9
   [ -s "$LEDGER" ] || printf 'time\tepoch\trun\tmodel\teffort\tmode\tsec\tin\tout\tcache_read\tcache_write\ttotal\tcost\texit\n' >&9
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "$(date +%Y-%m-%dT%H:%M:%S%z)" "$(date +%s)" "$run_id" "$model" "$effort" \

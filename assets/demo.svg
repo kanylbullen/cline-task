@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 476" width="1000" height="476" role="img" aria-label="Terminal: cline-task has Claude Haiku fix a one-line bug in a git worktree in 12 seconds for $0.0017; the git receipt shows one file changed, nothing denied, exit code 0.">
+<rect x="0.5" y="0.5" width="999" height="475" rx="10" fill="#0d1117" stroke="#30363d"/>
+<circle cx="28" cy="24" r="6" fill="#ff5f56"/>
+<circle cx="48" cy="24" r="6" fill="#ffbd2e"/>
+<circle cx="68" cy="24" r="6" fill="#27c93f"/>
+<text x="500.0" y="28" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="12.5" fill="#8b949e">cline-task — a real run</text>
+<g font-family="ui-monospace,SFMono-Regular,SF Mono,Menlo,Consolas,Liberation Mono,DejaVu Sans Mono,monospace" font-size="13" xml:space="preserve">
+<text x="28" y="62" xml:space="preserve" style="white-space:pre"><tspan fill="#3fb950">$ </tspan><tspan fill="#e6edf3">cline-task -r ~/src/myapp -b origin/main -w -a "python3 test_m.py" -m haiku-low -n fix-add \</tspan></text>
+<text x="28" y="82" xml:space="preserve" style="white-space:pre"><tspan fill="#e6edf3">    -p "Fix the bug in m.py so that python3 test_m.py prints ok. Run the test to prove it."</tspan></text>
+<text x="28" y="122" xml:space="preserve" style="white-space:pre"><tspan fill="#8b949e">== cline-task fix-add · anthropic/claude-haiku-5.5 (low) · </tspan><tspan fill="#e6edf3">12s</tspan><tspan fill="#8b949e"> · </tspan><tspan fill="#e6edf3">36652 tokens</tspan><tspan fill="#8b949e"> · </tspan><tspan fill="#e6edf3">$0.0017</tspan></text>
+<text x="28" y="142" xml:space="preserve" style="white-space:pre"><tspan fill="#8b949e">directory: </tspan><tspan fill="#e6edf3">~/worktrees/cline-fix-add</tspan><tspan fill="#8b949e">  (branch cline/fix-add)</tspan></text>
+<text x="28" y="162" xml:space="preserve" style="white-space:pre"><tspan fill="#8b949e">clean up:  </tspan><tspan fill="#e6edf3">git -C ~/src/myapp worktree remove ~/worktrees/cline-fix-add &amp;&amp;</tspan></text>
+<text x="28" y="182" xml:space="preserve" style="white-space:pre"><tspan fill="#e6edf3">           git -C ~/src/myapp branch -D cline/fix-add</tspan></text>
+<text x="28" y="202" xml:space="preserve" style="white-space:pre"><tspan fill="#8b949e">log:       ~/.cache/cline-task/20261118-092412-fix-add</tspan></text>
+<text x="28" y="222" xml:space="preserve" style="white-space:pre"><tspan fill="#79c0ff">-- git (the receipt, not the agent's word) --</tspan></text>
+<text x="28" y="242" xml:space="preserve" style="white-space:pre"><tspan fill="#e6edf3">files changed during the run:</tspan></text>
+<text x="28" y="262" xml:space="preserve" style="white-space:pre"><tspan fill="#e6edf3"> m.py | 2 </tspan><tspan fill="#3fb950">+</tspan><tspan fill="#f85149">-</tspan></text>
+<text x="28" y="282" xml:space="preserve" style="white-space:pre"><tspan fill="#e6edf3"> 1 file changed, 1 insertion(+), 1 deletion(-)</tspan></text>
+<text x="28" y="302" xml:space="preserve" style="white-space:pre"><tspan fill="#79c0ff">-- denied --</tspan></text>
+<text x="28" y="322" xml:space="preserve" style="white-space:pre"><tspan fill="#3fb950">nothing</tspan></text>
+<text x="28" y="342" xml:space="preserve" style="white-space:pre"><tspan fill="#79c0ff">-- answer --</tspan></text>
+<text x="28" y="362" xml:space="preserve" style="white-space:pre"><tspan fill="#e6edf3">m.py had `return a-b`, which subtracts instead of adding. I changed it to `return a+b`.</tspan></text>
+<text x="28" y="382" xml:space="preserve" style="white-space:pre"><tspan fill="#e6edf3">Running `python3 test_m.py` printed `ok`. No commit was made.</tspan></text>
+<text x="28" y="422" xml:space="preserve" style="white-space:pre"><tspan fill="#3fb950">$ </tspan><tspan fill="#e6edf3">echo $?</tspan></text>
+<text x="28" y="442" xml:space="preserve" style="white-space:pre"><tspan fill="#3fb950">0</tspan></text>
+</g></svg>

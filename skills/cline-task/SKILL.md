@@ -62,8 +62,11 @@ ${CLAUDE_PLUGIN_ROOT}/bin/cline-task -r /abs/path/to/repo -b origin/main -w -a "
   `-u 7` the week's cost per model.
 - **Respect the budget.** If cline-task refuses a run because `CLINE_TASK_BUDGET` is spent (exit 2),
   do not pass `-B` on your own: pick a cheaper model, do it yourself, or ask the user.
-- A repository that ships cline hooks (`.clinerules/hooks`, `.cline/hooks`) is refused: cline would
-  run them beside the guard, able to override it.
+- A repository that ships cline hooks or plugins (`.clinerules/hooks`, `.cline/hooks`,
+  `.cline/plugins`), or a symlink pointing out of the tree, is refused: cline would run that code
+  beside the guard, or a permitted command could read through the link.
+- Commands run with a small environment (PATH, HOME, locale, temp and XDG directories, proxies).
+  If a test command needs a variable, pass it with `-v NAME`; never pass a secret that way.
 
 ## Reading the result
 
