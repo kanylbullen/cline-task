@@ -107,6 +107,8 @@ case $tool in
     paths=$(jq -r '[.tool_call.input | .. | strings] | .[]' <<<"$payload") || hard "unreadable $tool input"
     [ -n "$paths" ] || soft "$tool needs a path"
     while IFS= read -r p; do
+      # A leading ~ is the home directory, whether or not cline expands it.
+      [[ $p == "~"* ]] && p=$HOME${p#"~"}
       within "$p" read || soft "reading outside the working directory is not allowed: $p"
     done <<<"$paths"
     allow ;;
@@ -148,19 +150,43 @@ case $tool in
       done <<<"${GUARD_ALLOW:-}"
       [ $ok = 1 ] || soft "not an allowed command: $c"
       # An allowed command can still be pointed elsewhere: grep -r x /home,
-      # git -C /other, a symlink in the tree, -rf/etc/x. Every word that is
-      # not an option is a path to check, relative ones against the root, so
-      # a symlink resolves; an option's glued or =value is checked too.
-      read -ra words <<<"$c"
+      # git -C /other, a symlink in the tree, -rf/etc/x, or a glob such as
+      # .?/.? that the shell expands to ../.. after this check. So the command
+      # is split into words the way sh will split it, quotes and all: a glob
+      # character outside quotes is refused, and every word that is not an
+      # option is a path to check, relative ones against the root. An option
+      # with a path glued to it (-f/x, -rfdir/../x) has every tail checked.
+      words=() word="" quote="" started=0 glob=0
+      for ((i = 0; i < ${#c}; i++)); do
+        ch=${c:i:1}
+        if [ -n "$quote" ]; then
+          if [ "$ch" = "$quote" ]; then quote=""; else word+=$ch; fi
+          continue
+        fi
+        case $ch in
+          "'" | '"') quote=$ch started=1 ;;
+          ' ' | $'\t') [ $started = 1 ] && words+=("$word"); word="" started=0 ;;
+          '*' | '?' | '[' | ']') glob=1; word+=$ch; started=1 ;;
+          *) word+=$ch; started=1 ;;
+        esac
+      done
+      [ -z "$quote" ] || soft "unbalanced quotes: $c"
+      [ $started = 1 ] && words+=("$word")
+      [ $glob = 0 ] || soft "glob characters (* ? [ ]) are allowed only inside quotes: $c"
       [ ${#words[@]} -le 200 ] || soft "too many words in one command"
       for w in "${words[@]}"; do
-        w=${w//\"/} w=${w//\'/}
         case $w in
           --*=*) w=${w#*=} ;;
           --*) continue ;;
           -*)
-            [[ $w =~ ^-[A-Za-z0-9]+([/~.].*)$ ]] || continue
-            w=${BASH_REMATCH[1]} ;;
+            case $w in */* | *..* | *"~"*) ;; *) continue ;; esac
+            [ ${#w} -le 300 ] || soft "option too long: $c"
+            for ((j = 2; j < ${#w}; j++)); do
+              t=${w:j}
+              [[ $t == "~"* ]] && t=$HOME${t#"~"}
+              within "$t" read || soft "commands may not reach outside the working directory: $c"
+            done
+            continue ;;
         esac
         [ -n "$w" ] || continue
         [[ $w == "~"* ]] && w=$HOME${w#"~"}

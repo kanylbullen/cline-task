@@ -13,6 +13,7 @@
 #
 # README.md: https://github.com/kanylbullen/cline-task
 set -uo pipefail
+export LC_NUMERIC=C # dollars are printed and parsed with a decimal point
 
 VERSION=0.1.0
 CORE_LENSES=(correctness security-abuse architecture code-quality-conventions simplicity-scope)
@@ -160,7 +161,7 @@ EOF
 # --- options ----------------------------------------------------------------------
 repo="" ref="" dbase="" lenses_arg="" model_all="" agg_model="" name="" tmo=20m skip_agg=0
 extra=() lens_specs=() ctx_files=()
-declare -A lens_model=()
+declare -A lens_model=() lens_pid=()
 while getopts ":r:b:d:l:x:a:m:M:g:n:t:AVh" opt; do
   case $opt in
     r) repo=$OPTARG ;;
@@ -189,7 +190,8 @@ shift $((OPTIND - 1))
 [ $# -eq 0 ] || die "unexpected arguments: $*"
 [ -n "$repo" ] && [ -n "$ref" ] || die "say what to review: -r REPO -b REF (see -h)"
 [[ $ref == -* || $dbase == -* ]] && die "-b and -d take refs such as origin/main"
-[[ $tmo =~ ^0*[1-9][0-9]{0,5}[smh]?$ ]] || die "-t should be e.g. 20m, 1h or 300s"
+# The same rule as cline-task's, checked here so that nothing starts first.
+[[ $tmo =~ ^([0-9]{1,6})([smh]?)$ ]] && [ $((10#${BASH_REMATCH[1]})) -gt 0 ] || die "-t should be e.g. 20m, 1h or 300s"
 
 top=$(git -C "$repo" rev-parse --show-toplevel 2>/dev/null) || die "$repo is not a git work tree"
 repo=$top repo_name=$(basename -- "$repo")
@@ -246,7 +248,7 @@ mkdir "$out/shared"
 for r in "$ref" "$dbase"; do
   rem=${r%%/*}
   if [ -n "$r" ] && [ "$rem" != "$r" ] && git -C "$repo" remote | grep -Fqx -- "$rem"; then
-    git -C "$repo" fetch -q -- "$rem" || die "git fetch $rem failed"
+    timeout 300 git -C "$repo" fetch -q -- "$rem" || die "git fetch $rem failed"
   fi
 done
 ref_sha=$(git -C "$repo" rev-parse --verify -q "$ref^{commit}") || die "cannot find $ref in $repo"
@@ -323,13 +325,17 @@ for l in "${lenses[@]}"; do
     printf '%s\n' "$lens_file"
     common_text
   } >"$out/$l.prompt"
-  ("$cline_task" -r "$repo" -b "$ref_sha" -n "$name-$l" -t "$tmo" -m "$(model_of "$l")" -R "$out/shared" \
-     ${extra[@]+"${extra[@]}"} -f "$out/$l.prompt" >"$out/$l.out" 2>"$out/$l.err"
-   echo $? >"$out/$l.rc") &
-  pids+=($!)
+  # cline-task itself in the background, not a subshell around it, so that a
+  # signal to the review reaches every task.
+  "$cline_task" -r "$repo" -b "$ref_sha" -n "$name-$l" -t "$tmo" -m "$(model_of "$l")" -R "$out/shared" \
+    ${extra[@]+"${extra[@]}"} -f "$out/$l.prompt" >"$out/$l.out" 2>"$out/$l.err" &
+  pids+=($!) lens_pid[$l]=$!
   sleep 1 # cline-task names its log directory by the second
 done
-wait "${pids[@]}"
+for l in "${lenses[@]}"; do
+  wait "${lens_pid[$l]}"
+  echo $? >"$out/$l.rc"
+done
 pids=()
 
 answer_of() { sed -n '/^-- answer --$/,$p' "$1" | tail -n +2; }
@@ -374,8 +380,11 @@ if [ "$(wc -c <"$out/aggregate.prompt")" -gt 118000 ]; then
   exit 3
 fi
 "$cline_task" -r "$repo" -b "$ref_sha" -n "$name-aggregate" -t "$tmo" -m "$(model_of aggregate)" -R "$out/shared" \
-  -f "$out/aggregate.prompt" >"$out/aggregate.out" 2>"$out/aggregate.err"
+  -f "$out/aggregate.prompt" >"$out/aggregate.out" 2>"$out/aggregate.err" &
+pids=($!)
+wait "${pids[0]}"
 arc=$?
+pids=()
 answer_of "$out/aggregate.out" >"$out/aggregate.md"
 total=$(for f in "$out"/*.out; do cost_of "$f"; done | tr -d '$' | awk '{ t += $1 } END { printf "$%.2f", t }')
 if { [ $arc = 0 ] || [ $arc = 4 ]; } && [ -s "$out/aggregate.md" ]; then

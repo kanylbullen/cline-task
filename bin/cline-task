@@ -10,9 +10,10 @@
 #   - The one real control is a PreToolUse hook, and it fails OPEN: a hook that
 #     crashes or prints nothing lets the call through. lib/guard fails closed.
 #   - --hooks-dir does nothing. Hooks are read from <config dir>/hooks, and also
-#     from the repository's own .clinerules/hooks and .cline/hooks — code from the
-#     repository, run on this machine, able to override the guard's decision.
-#     cline-task refuses a repository that has them.
+#     from the repository's own .clinerules/hooks and .cline/hooks, and plugins
+#     from .cline/plugins: code from the repository, run on this machine, able to
+#     override the guard's decision. cline-task refuses a tree that has any, or
+#     that has a symlink pointing out of it.
 #   - -t does not stop a headless run, and killing cline leaves the commands it
 #     started running. The run goes in a systemd scope with a hard limit.
 #   - A run stopped by a hook exits 0. The answer and the cost are in the last
@@ -20,6 +21,7 @@
 #
 # README.md has the details: https://github.com/kanylbullen/cline-task
 set -uo pipefail
+export LC_NUMERIC=C # dollars are printed and parsed with a decimal point
 
 VERSION=0.1.0
 
@@ -45,11 +47,13 @@ WT_ROOT=${CLINE_TASK_WORKTREES:-$HOME/worktrees}
 LOG_ROOT=${CLINE_TASK_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/cline-task}
 [[ $WT_ROOT == /* ]] || WT_ROOT=$PWD/$WT_ROOT
 [[ $LOG_ROOT == /* ]] || LOG_ROOT=$PWD/$LOG_ROOT
+[[ $CONFIG == /* ]] || CONFIG=$PWD/$CONFIG
 # Dollars that cline-task may spend in 24 hours, e.g. 5. None by default.
 BUDGET=${CLINE_TASK_BUDGET:-}
 # Where the OpenRouter key is read when OPENROUTER_API_KEY is not set: the key
 # the Cline CLI itself saved.
 KEY_FILE=${CLINE_TASK_KEY_FILE:-$HOME/.cline/data/secrets.json}
+[[ $KEY_FILE == /* ]] || KEY_FILE=$PWD/$KEY_FILE
 # Commands the agent may always run. The guard also refuses any word that
 # names a path outside the working directory, so grep cannot search the rest
 # of the disk. Not git log/diff/show (--output=FILE writes a file) or rg (--pre
@@ -363,12 +367,17 @@ preflight
 # repository's code, run on this machine, and a hook's answer can override the
 # guard's. ~/Documents/Cline/{Hooks,Plugins} are the user's own.
 repo_hooks() { # $1: a directory, or a repo and a commit
+  local p
   if [ $# = 2 ]; then
-    git -C "$1" ls-tree -r --name-only "$2" -- .clinerules/hooks .cline/hooks .cline/plugins 2>/dev/null | head -n 3
-  else
-    # Any entry at all, symlinks included.
-    find "$1/.clinerules/hooks" "$1/.cline/hooks" "$1/.cline/plugins" -mindepth 1 2>/dev/null | head -n 3
+    git -C "$1" ls-tree -r --name-only "$2" -- .clinerules .cline 2>/dev/null |
+      command grep -E '^\.(clinerules|cline)/(hooks|plugins)/' | head -n 3
+    return
   fi
+  # A symlinked .cline or .clinerules, or any entry under the hook and plugin
+  # directories, the directories reached through symlinks too (-H).
+  for p in .clinerules .cline; do [ -L "$1/$p" ] && echo "$p (a symlink)"; done
+  find -H "$1/.clinerules/hooks" "$1/.cline/hooks" "$1/.cline/plugins" -mindepth 0 -maxdepth 1 2>/dev/null |
+    sed "s|^$1/||" | head -n 3
 }
 for d in Hooks Plugins; do
   [ -n "$(ls -A "$HOME/Documents/Cline/$d" 2>/dev/null)" ] &&
@@ -422,11 +431,12 @@ if [ -n "$repo" ]; then
   exec 8>&-
   dir=$(cd -P -- "$dir" && pwd -P) || die "cannot enter $WT_ROOT/cline-$name"
   is_git=1 wt=1
-  l=$(outside_link "$dir")
-  if [ -n "$l" ]; then
+  l=$(outside_link "$dir") h=$(repo_hooks "$dir")
+  if [ -n "$l" ] || [ -n "$h" ]; then
     git -C "$repo" worktree remove --force "$dir" 2>/dev/null
     [ -n "$branch" ] && git -C "$repo" branch -q -D "$branch" 2>/dev/null
-    die "$base has a symlink that points outside the tree ($l); a permitted command could read through it, so cline-task does not run on it"
+    [ -n "$l" ] && die "$base has a symlink that points outside the tree ($l); a permitted command could read through it, so cline-task does not run on it"
+    die "$base has cline hooks or plugins ($(paste -sd ' ' - <<<"$h")). cline would run them on this machine, beside the guard and able to override it, so cline-task does not run on it"
   fi
 else
   [ -d "$dir" ] || die "$dir does not exist"
@@ -474,10 +484,16 @@ cp -- "$GUARD" "$cfg/hooks/PreToolUse" && chmod 755 "$cfg/hooks/PreToolUse" || d
 ( umask 077; K=$(api_key) jq -n '{openRouterApiKey: env.K}' >"$cfg/data/secrets.json" ) ||
   die "cannot write the run's key file"
 scope=""
+finished=0 cpid=""
 cleanup() {
+  [ -n "$cpid" ] && kill -TERM "$cpid" 2>/dev/null
+  [ -n "$scope" ] && systemctl --user stop "$scope.scope" 2>/dev/null
   # cline copies the key into its provider settings as well.
   rm -rf -- "$cfg/data/secrets.json" "$cfg/data/settings" "$MODELS_CACHE.$$"
-  [ -n "$scope" ] && systemctl --user stop "$scope.scope" 2>/dev/null
+  # An interrupted read task leaves nothing behind but its log.
+  if [ $finished = 0 ] && [ $wt = 1 ] && [ $write = 0 ] && [ $keep = 0 ] && [ -d "$dir" ]; then
+    git -C "$repo" worktree remove --force "$dir" 2>/dev/null
+  fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
@@ -551,8 +567,12 @@ envv+=("GUARD_ENV=$cfg/env")
 envv+=("GUARD_MODE=$([ $write = 1 ] && echo write || echo read)" "GUARD_ROOT=$dir" "GUARD_READ=$read_dirs"
   "GUARD_DENY=$deny_dirs" "GUARD_ALLOW=$allow_lines" "GUARD_LOG=$logdir/denied.tsv")
 (cd "$dir" && "${runner[@]}" env -i "${envv[@]}" cline -c "$dir" --config "$cfg" --data-dir "$cfg/data" -P openrouter -m "$model" \
-  --thinking "$effort" --json -y --retries 3 "$full") >"$logdir/events.jsonl" 2>"$logdir/stderr" </dev/null
-rc=$? elapsed=$(($(date +%s) - started))
+  --thinking "$effort" --json -y --retries 3 "$full") >"$logdir/events.jsonl" 2>"$logdir/stderr" </dev/null &
+# In the background, so that INT or TERM reach the trap at once instead of after
+# cline returns; the trap's cleanup then stops the scope.
+cpid=$!
+wait "$cpid"
+rc=$? elapsed=$(($(date +%s) - started)) cpid="" finished=1
 cleanup
 
 result=$(grep '"type":"run_result"' "$logdir/events.jsonl" | tail -n 1)
@@ -634,7 +654,7 @@ fi
 # --- the ledger ------------------------------------------------------------------------
 {
   exec 9>>"$LEDGER"
-  flock -w 30 9
+  flock -w 30 9 || exit 1
   [ -s "$LEDGER" ] || printf 'time\tepoch\trun\tmodel\teffort\tmode\tsec\tin\tout\tcache_read\tcache_write\ttotal\tcost\texit\n' >&9
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "$(date +%Y-%m-%dT%H:%M:%S%z)" "$(date +%s)" "$run_id" "$model" "$effort" \
