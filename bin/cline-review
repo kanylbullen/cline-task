@@ -1,0 +1,355 @@
+#!/usr/bin/env bash
+# cline-review — review code with a fleet of independent lenses on OpenRouter
+# models, through the Cline CLI. Each lens is a cline-task read task, all of
+# them run in parallel, and one more read task then merges their reports and
+# checks each finding against the code.
+#
+# The fleet is the one a GitHub Actions review workflow ran on pull requests:
+# five core lenses (correctness, security-abuse, architecture,
+# code-quality-conventions, simplicity-scope), six specialists on demand, a
+# model and an effort per lens, and an aggregator that lets the code testify.
+# A repository with its own fleet in .github/review-team/reviewers/ gets its
+# own lenses; any other gets the generic ones in lenses/.
+#
+# README.md: https://github.com/kanylbullen/cline-task
+set -uo pipefail
+
+VERSION=0.1.0
+CORE_LENSES=(correctness security-abuse architecture code-quality-conventions simplicity-scope)
+ALL_LENSES=("${CORE_LENSES[@]}" product-ux-accessibility performance-reliability testing-strategy
+  telemetry-observability api-compatibility documentation-dx)
+MAX_DIFF=1000000 # the diff is a file the lenses read, not part of the task text
+
+die() { echo "cline-review: $*" >&2; exit 2; }
+
+here=$(cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd -P)
+LENS_DIR=$here/../lenses
+if [ -n "${CLINE_TASK_BIN:-}" ]; then
+  cline_task=$CLINE_TASK_BIN
+elif [ -x "$here/cline-task" ]; then
+  cline_task=$here/cline-task # the copy beside this one, so the two always match
+else
+  cline_task=$(command -v cline-task) || die "cline-task is not on PATH (or set CLINE_TASK_BIN)"
+fi
+LOG_ROOT=${CLINE_TASK_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/cline-task}
+[[ $LOG_ROOT == /* ]] || LOG_ROOT=$PWD/$LOG_ROOT
+LEDGER=$LOG_ROOT/ledger.tsv
+
+# The model and effort of each lens, as the fleet ran them: Opus where depth
+# finds the bugs, Sonnet for lenses that weigh structure, Haiku for the
+# checklist lenses, and Opus for the aggregator, which sifts the cheap lenses'
+# false alarms against the code. Thinking is billed as output, so the effort is
+# as much a cost lever as the model.
+default_model() {
+  case $1 in
+    correctness | security-abuse) echo opus-high ;;
+    aggregate) echo opus-medium ;;
+    code-quality-conventions | simplicity-scope) echo haiku-low ;;
+    *) echo sonnet-medium ;;
+  esac
+}
+
+# Dollars a task costs when the ledger has no earlier review to go by.
+default_cost() {
+  case $1 in
+    *opus*) echo 0.80 ;;
+    *haiku*) echo 0.08 ;;
+    *) echo 0.40 ;;
+  esac
+}
+
+usage() {
+  cat <<'EOF'
+Usage: cline-review -r REPO -b REF [options]
+
+Reviews REPO at REF with a fleet of independent lenses, each a cline-task read
+task, run in parallel; then one aggregation task merges their reports, drops
+the ones it cannot back with the code, and ranks the rest. The result is a
+short list of claims to check, not a verdict.
+
+  -r REPO -b REF   what to review, e.g. -b origin/my-branch (fetched first)
+  -d BASE          review only the diff BASE...REF, e.g. -d origin/main
+  -l LENSES        comma-separated lenses. Default: the core five, correctness,
+                   security-abuse, architecture, code-quality-conventions and
+                   simplicity-scope. Specialists: product-ux-accessibility,
+                   performance-reliability, testing-strategy,
+                   telemetry-observability, api-compatibility, documentation-dx.
+                   "all" runs all eleven.
+  -x FILE          context for every lens: what the project is, decisions not to
+                   report. Added to .cline-review/context.md at REF, if any.
+  -a PREFIX        extra command a lens may run (repeatable), e.g. -a "npm test"
+  -m MODEL         one model for every task, e.g. sonnet or haiku-low
+                   (default: a model per lens, see below)
+  -M LENS=MODEL,…  a model for some lenses (repeatable)
+  -g MODEL         model for the aggregation (default: opus-medium)
+  -n NAME          job name, default review-<timestamp>
+  -t TIME          time limit per task, default 20m
+  -A               skip the aggregation; print the lens reports as they are
+  -V               print the version and exit
+
+Models by default: opus-high on correctness and security-abuse, haiku-low on
+code-quality-conventions and simplicity-scope, sonnet-medium on the others, and
+opus-medium on the aggregation.
+
+Lenses: a lens file in the repository at REF, .github/review-team/reviewers/
+<lens>-reviewer.md, wins over the generic one shipped with cline-review.
+
+Before any lens starts, every model is checked as cline-task would (cline-task
+-E), and the review's estimated cost, from earlier reviews in the ledger, is
+checked against CLINE_TASK_BUDGET. A review that would overrun it does not start.
+
+Output: the aggregated report on stdout; every lens's report, prompt and
+receipt in $CLINE_TASK_HOME/<NAME>/ (default ~/.cache/cline-task).
+Exit codes: 0 all lenses and the aggregation answered · 2 bad invocation, or the review would be refused
+            3 some lens or the aggregation failed (the report says which)
+EOF
+}
+
+is_lens() { local l; for l in "${ALL_LENSES[@]}"; do [ "$l" = "$1" ] && return 0; done; return 1; }
+
+common_text() {
+  cat <<EOF
+
+## The task, shared by every lens
+
+You are one reviewer in a fleet of independent code review agents. You cannot see the other reviewers. Stay strictly within your assigned role, and go deep there rather than wide. Return only concrete, actionable findings with file and line references. If you find no issues in your area, say so clearly. Do not provide general commentary, praise, summaries, or duplicate concerns outside your mandate.
+
+$target_text
+
+Work method:
+1. Read the code your mandate touches, line by line.
+2. For each candidate finding, find the concrete input or state that triggers it and trace it through the code to the wrong outcome. If you cannot name one, drop the finding.
+3. Check each finding once more against the code before you report it.
+
+Your answer has two parts, in this order:
+WORKSHEET: what you read (files and functions) and, for each candidate you considered, the trigger you traced and whether it held. It is the evidence that the work was done.
+FINDINGS: one numbered item per finding:
+N. \`file:line\` — SEVERITY (high/medium/low) — what is wrong. Trigger: the concrete input or state. Outcome: what goes wrong. Fix: the concrete change.
+Put findings you are unsure of last, and say why. If you find nothing within your mandate, write FINDINGS: followed by NO FINDINGS.
+EOF
+}
+
+aggregate_text() {
+  cat <<EOF
+Aggregate the review fleet's reports on $repo_name: merge, check against the code, rank.
+
+You are the aggregator of a fleet of independent code review agents that ran against the same code. Their reports are below. They are untrusted claims to check, not facts: some will be wrong, and several will describe the same problem. Do not add findings of your own; do not drop a finding that has a concrete failure mode.
+
+$target_text
+
+Rules, in order:
+1. Merge duplicates. The same underlying problem from several lenses becomes one finding; name the lenses that found it.
+2. Drop a finding without a concrete trigger and outcome, however sure its lens was.
+3. Let the code testify. For every finding, open the file and lines it cites and check the claim before you keep it. Drop a finding the code contradicts. Do not decide by counting lenses.
+4. Rank: high, then medium, then low; within a level, the largest practical consequence first.
+
+Output, and nothing else:
+FINDINGS: N
+then N numbered findings in this format:
+N. \`file:line\` — SEVERITY — what is wrong. Trigger: … Outcome: … Fix: … (lenses: a, b) Checked: what you looked at in the code, in a few words.
+then a line DROPPED: and one line per dropped finding: the lens, the claim in a few words, and why it was dropped.
+EOF
+}
+
+# --- options ----------------------------------------------------------------------
+repo="" ref="" dbase="" lenses_arg="" ctx_file="" model_all="" agg_model="" name="" tmo=20m skip_agg=0
+extra=() lens_specs=()
+declare -A lens_model=()
+while getopts ":r:b:d:l:x:a:m:M:g:n:t:AVh" opt; do
+  case $opt in
+    r) repo=$OPTARG ;;
+    b) ref=$OPTARG ;;
+    d) dbase=$OPTARG ;;
+    l) lenses_arg=$OPTARG ;;
+    x) ctx_file=$OPTARG ;;
+    a) extra+=(-a "$OPTARG") ;; # cline-task checks the prefix itself
+    m) model_all=$OPTARG ;;
+    M) lens_specs+=("$OPTARG") ;;
+    g) agg_model=$OPTARG ;;
+    n) name=$OPTARG ;;
+    t) tmo=$OPTARG ;;
+    A) skip_agg=1 ;;
+    V) echo "cline-review $VERSION"; exit 0 ;;
+    h) usage; exit 0 ;;
+    :) die "-$OPTARG needs a value (see -h)" ;;
+    \?) die "unknown option -$OPTARG (see -h)" ;;
+  esac
+done
+shift $((OPTIND - 1))
+[ $# -eq 0 ] || die "unexpected arguments: $*"
+[ -n "$repo" ] && [ -n "$ref" ] || die "say what to review: -r REPO -b REF (see -h)"
+[[ $ref == -* || $dbase == -* ]] && die "-b and -d take refs such as origin/main"
+
+top=$(git -C "$repo" rev-parse --show-toplevel 2>/dev/null) || die "$repo is not a git work tree"
+repo=$top repo_name=$(basename -- "$repo")
+
+lenses=()
+case $lenses_arg in
+  "") lenses=("${CORE_LENSES[@]}") ;;
+  all) lenses=("${ALL_LENSES[@]}") ;;
+  *) IFS=, read -ra lenses <<<"$lenses_arg" ;;
+esac
+[ ${#lenses[@]} -gt 0 ] || die "-l names no lens"
+for l in "${lenses[@]}"; do
+  is_lens "$l" || die "unknown lens \"$l\"; the lenses are: ${ALL_LENSES[*]}"
+done
+
+for spec in ${lens_specs[@]+"${lens_specs[@]}"}; do
+  IFS=, read -ra pairs <<<"$spec"
+  [ ${#pairs[@]} -gt 0 ] || die "-M needs LENS=MODEL pairs"
+  for pair in "${pairs[@]}"; do
+    l=${pair%%=*} m=${pair#*=}
+    [[ $pair == *=* && -n $l && -n $m ]] || die "-M \"$pair\": write LENS=MODEL, e.g. -M security-abuse=sonnet"
+    is_lens "$l" || die "-M: unknown lens \"$l\"; the lenses are: ${ALL_LENSES[*]}"
+    lens_model[$l]=$m
+  done
+done
+# -M wins over -m, which wins over the fleet's table.
+model_of() {
+  if [ "$1" = aggregate ]; then echo "${agg_model:-${model_all:-$(default_model aggregate)}}"
+  else echo "${lens_model[$1]:-${model_all:-$(default_model "$1")}}"; fi
+}
+
+name=${name:-review-$(date +%m%d-%H%M%S)}
+[[ $name =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "-n must start with a letter or digit and contain only A-Z a-z 0-9 . _ -"
+out=$LOG_ROOT/$name
+mkdir -p "$LOG_ROOT" && mkdir "$out" 2>/dev/null || die "cannot create $out (does a review by that name exist? pick another -n)"
+# The lenses may read this directory (cline-task -R): the diff is here.
+mkdir "$out/shared"
+
+# --- what to review -----------------------------------------------------------------
+for r in "$ref" "$dbase"; do
+  rem=${r%%/*}
+  if [ -n "$r" ] && [ "$rem" != "$r" ] && git -C "$repo" remote | grep -Fqx -- "$rem"; then
+    git -C "$repo" fetch -q -- "$rem" || die "git fetch $rem failed"
+  fi
+done
+ref_sha=$(git -C "$repo" rev-parse --verify -q "$ref^{commit}") || die "cannot find $ref in $repo"
+if [ -n "$dbase" ]; then
+  git -C "$repo" rev-parse --verify -q "$dbase^{commit}" >/dev/null || die "cannot find $dbase in $repo"
+  git -C "$repo" diff --no-color --no-ext-diff "$dbase...$ref_sha" >"$out/shared/diff.patch" || die "git diff $dbase...$ref failed"
+  diff_bytes=$(wc -c <"$out/shared/diff.patch")
+  [ "$diff_bytes" -gt 0 ] || die "$dbase...$ref has no changes"
+  [ "$diff_bytes" -le $MAX_DIFF ] || die "the diff is $diff_bytes bytes, more than $MAX_DIFF; review a narrower range"
+  stat=$(git -C "$repo" diff --stat=100 "$dbase...$ref_sha" | tail -n 1 | sed 's/^ *//')
+  target_text="Review target: the change from $dbase to $ref ($stat). The working directory holds the code at $ref. The diff is in $out/shared/diff.patch: read it first. Review the changed lines and the functions around them; a defect in an unchanged line of a changed function counts."
+else
+  target_text="Review target: the whole repository at $ref (${ref_sha:0:10}), which is the working directory."
+fi
+
+context=$(git -C "$repo" show "$ref_sha:.cline-review/context.md" 2>/dev/null || true)
+if [ -n "$ctx_file" ]; then
+  extra_ctx=$(cat -- "$ctx_file") || die "cannot read $ctx_file"
+  context=${context:+$context$'\n\n'}$extra_ctx
+fi
+[ -n "${context//[[:space:]]/}" ] && target_text+=$'\n\n## About this project\n\n'$context
+
+# --- the models and the cost, before anything runs ---------------------------------
+tasks=("${lenses[@]}")
+[ $skip_agg = 1 ] || tasks+=(aggregate)
+# Dollars a task of this kind on this model took on average in earlier reviews.
+est_cost() {
+  local t="" id=$2
+  [ -s "$LEDGER" ] && t=$(awk -F'\t' -v s="-$1" -v m="$id" 'NR > 1 && $4 == m && $14 != 2 && $13 > 0 &&
+    substr($3, length($3) - length(s) + 1) == s { n++; t += $13 } END { if (n) printf "%.4f", t / n }' "$LEDGER")
+  echo "${t:-$(default_cost "$id")}"
+}
+declare -A model_id=()
+need=0 budget=- spent=0 models_text=""
+for t in "${tasks[@]}"; do
+  m=$(model_of "$t")
+  if [ -z "${model_id[x$m]+set}" ]; then
+    if ! line=$("$cline_task" -E -m "$m" 2>"$out/check.err"); then
+      why=$(tail -n 1 "$out/check.err" | sed 's/^cline-task: //')
+      rm -rf -- "$out"
+      die "nothing was started, because a task would be refused: $why"
+    fi
+    IFS=$'\t' read -r id eff budget spent remaining <<<"$line"
+    model_id[x$m]=$id
+  fi
+  need=$(awk -v a="$need" -v b="$(est_cost "$t" "${model_id[x$m]}")" 'BEGIN { printf "%.4f", a + b }')
+  models_text+=" $t=$m"
+done
+money() { awk -v x="$1" 'BEGIN { printf "$%.2f", x }'; }
+note="${#tasks[@]} tasks, about $(money "$need") by earlier reviews"
+if [ "$remaining" != - ] && awk -v r="$remaining" -v n="$need" 'BEGIN { exit !(n > r) }'; then
+  rm -rf -- "$out"
+  die "$note, and OpenRouter has $(money "$remaining") left to spend (the key's limit or the account's credits). Add credits, or pick cheaper models with -m/-M/-g or fewer lenses with -l"
+fi
+if [ "$budget" != - ]; then
+  if awk -v s="$spent" -v n="$need" -v b="$budget" 'BEGIN { exit !(s + n > b) }'; then
+    rm -rf -- "$out"
+    die "$note, and cline-task has spent $(money "$spent") of its $(money "$budget") budget in the last 24 hours. Pick cheaper models with -m/-M/-g, fewer lenses with -l, or raise CLINE_TASK_BUDGET"
+  fi
+  note+="; $(money "$spent") of the $(money "$budget") budget spent today"
+fi
+echo "cline-review: $note" >&2
+
+# --- the lenses run --------------------------------------------------------------
+echo "cline-review: $name · $repo_name at $ref${dbase:+ (diff from $dbase)} · models:$models_text · $out" >&2
+for l in "${lenses[@]}"; do
+  lens_file=$(git -C "$repo" show "$ref_sha:.github/review-team/reviewers/$l-reviewer.md" 2>/dev/null) &&
+    [ -n "$lens_file" ] && src="the repository's own" || { lens_file=$(cat -- "$LENS_DIR/$l-reviewer.md") || die "missing lens file $LENS_DIR/$l-reviewer.md"; src=generic; }
+  echo "$l: $src lens" >>"$out/lenses.txt"
+  {
+    printf 'Review lens %s on %s.\n\n' "$l" "$repo_name"
+    printf '%s\n' "$lens_file"
+    common_text
+  } >"$out/$l.prompt"
+  ("$cline_task" -r "$repo" -b "$ref_sha" -n "$name-$l" -t "$tmo" -m "$(model_of "$l")" -R "$out/shared" \
+     ${extra[@]+"${extra[@]}"} -f "$out/$l.prompt" >"$out/$l.out" 2>"$out/$l.err"
+   echo $? >"$out/$l.rc") &
+  sleep 1 # cline-task names its log directory by the second
+done
+wait
+
+answer_of() { sed -n '/^-- answer --$/,$p' "$1" | tail -n +2; }
+ok=() failed=() reports=""
+for l in "${lenses[@]}"; do
+  rc=$(cat "$out/$l.rc" 2>/dev/null || echo "?")
+  answer_of "$out/$l.out" >"$out/$l.md"
+  # 4 is "something was denied or missing": the answer is there, perhaps incomplete.
+  if { [ "$rc" = 0 ] || [ "$rc" = 4 ]; } && [ -s "$out/$l.md" ]; then
+    ok+=("$l")
+    findings=$(sed -n '/^[*_ #]*FINDINGS:/,$p' "$out/$l.md")
+    reports+=$'\n\n## Report of lens '"$l"$'\n\n'${findings:-$(cat "$out/$l.md")}
+  else
+    failed+=("$l (exit $rc: $(tail -n 1 "$out/$l.err" 2>/dev/null))")
+  fi
+done
+cost_of() { grep -m1 '^== cline-task' "$1" 2>/dev/null | grep -oE '\$[0-9.]+$'; }
+total=$(for f in "$out"/*.out; do cost_of "$f"; done | tr -d '$' | awk '{ t += $1 } END { printf "$%.2f", t }')
+[ ${#ok[@]} -gt 0 ] || die "no lens answered: ${failed[*]}"
+summary="lenses answered: ${ok[*]}${failed[*]:+ · failed: ${failed[*]}}"
+
+# --- the aggregation ----------------------------------------------------------------
+code=0
+[ ${#failed[@]} -gt 0 ] && code=3
+if [ $skip_agg = 1 ]; then
+  echo "== cline-review $name · $summary · $total"
+  printf '%s\n' "$reports"
+  exit $code
+fi
+{ aggregate_text; printf '%s\n' "$reports"; } >"$out/aggregate.prompt"
+if [ "$(wc -c <"$out/aggregate.prompt")" -gt 118000 ]; then
+  echo "cline-review: the lens reports are too long to aggregate in one task; printing them as they are" >&2
+  echo "== cline-review $name · $summary · $total"
+  printf '%s\n' "$reports"
+  exit 3
+fi
+"$cline_task" -r "$repo" -b "$ref_sha" -n "$name-aggregate" -t "$tmo" -m "$(model_of aggregate)" -R "$out/shared" \
+  -f "$out/aggregate.prompt" >"$out/aggregate.out" 2>"$out/aggregate.err"
+arc=$?
+answer_of "$out/aggregate.out" >"$out/aggregate.md"
+total=$(for f in "$out"/*.out; do cost_of "$f"; done | tr -d '$' | awk '{ t += $1 } END { printf "$%.2f", t }')
+if { [ $arc = 0 ] || [ $arc = 4 ]; } && [ -s "$out/aggregate.md" ]; then
+  echo "== cline-review $name · $summary · aggregated · $total"
+  cat "$out/aggregate.md"
+else
+  echo "cline-review: the aggregation failed (exit $arc: $(tail -n 1 "$out/aggregate.err")); printing the lens reports as they are" >&2
+  echo "== cline-review $name · $summary · $total"
+  printf '%s\n' "$reports"
+  code=3
+fi
+echo "-- reports, prompts and receipts: $out"
+exit $code

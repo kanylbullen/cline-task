@@ -1,0 +1,12 @@
+{
+  "name": "cline-task",
+  "owner": { "name": "kanylbullen" },
+  "description": "Offload bounded coding tasks and fleet code reviews to the Cline CLI on OpenRouter models.",
+  "plugins": [
+    {
+      "name": "cline-task",
+      "source": "./",
+      "description": "The cline-task and cline-review scripts, a guard hook, and a skill telling Claude when and how to offload work to Cline."
+    }
+  ]
+}

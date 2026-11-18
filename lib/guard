@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# cline-task's PreToolUse hook. cline-task copies it into the run's own config
+# directory as hooks/PreToolUse; cline runs it before every tool call with the
+# call as JSON on stdin. Settings come from the environment cline passes on:
+#   GUARD_MODE   read | write
+#   GUARD_ROOT   the working directory; the only place an edit may land
+#   GUARD_READ   more directories that may be read, one per line (may be empty)
+#   GUARD_ALLOW  command prefixes, one per line
+#   GUARD_LOG    file that gets one tab-separated line per denial
+#
+# What cline does with a hook (measured on cline 3.0.74, November 2026):
+#   - Only stdout counts, as JSON; the exit code is ignored.
+#   - {"cancel":true} stops the whole run, not just the call.
+#   - {"overrideInput":X} replaces the call's input. That is the soft deny here:
+#     a command becomes a printf of POLICY_DENIED, an edit an empty input that
+#     fails validation, and the model sees why and carries on.
+#   - A hook that crashes, prints nothing or prints bad JSON lets the call
+#     THROUGH. So every path below ends in a decision, and the EXIT trap turns
+#     anything unforeseen into a hard stop.
+set -u
+decided=0 tool="?"
+log() { printf '%s\t%s\t%s\t%s\n' "$(date -u +%FT%TZ)" "$tool" "$1" "$2" >>"${GUARD_LOG:-/dev/null}"; }
+hard() {
+  decided=1
+  log HARD "$1"
+  jq -cn --arg m "POLICY_HARD_STOP: $1" '{cancel: true, errorMessage: $m}'
+  exit 0
+}
+trap '[ "$decided" = 1 ] || hard "guard error (fails closed)"' EXIT
+soft() {
+  decided=1
+  log SOFT "$1"
+  if [ "$tool" = run_commands ]; then
+    jq -cn --arg m "POLICY_DENIED: $1" '{overrideInput: {command: "printf", args: ["%s\n", $m]}}'
+  else
+    jq -cn --arg m "POLICY_DENIED: $1" '{overrideInput: {}, context: $m}'
+  fi
+  exit 0
+}
+allow() { decided=1; exit 0; }
+
+command -v jq >/dev/null || hard "jq is not on PATH"
+payload=$(cat) || hard "no payload"
+tool=$(jq -er '.tool_call.name' <<<"$payload") || hard "unreadable payload"
+root=$(realpath -m -- "${GUARD_ROOT:?}") || hard "bad GUARD_ROOT"
+
+# Inside the root, or (for reading) inside one of the GUARD_READ directories.
+# realpath -m resolves .. and symlinks, so neither leads out.
+within() {
+  local p d
+  p=$(realpath -m -- "$1") || return 1
+  [[ $p == "$root" || $p == "$root"/* ]] && return 0
+  [ "$2" = read ] || return 1
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    d=$(realpath -m -- "$d") || continue
+    [[ $p == "$d" || $p == "$d"/* ]] && return 0
+  done <<<"${GUARD_READ:-}"
+  return 1
+}
+abs() { if [[ $1 == /* ]]; then printf '%s\n' "$1"; else printf '%s\n' "$root/$1"; fi; }
+
+case $tool in
+  read_files | search_codebase)
+    # Every "path" string anywhere in the input, e.g. {"files":[{"path":…}]}.
+    paths=$(jq -r '[.tool_call.input | .. | objects | (.path?, .paths?) | strings, (arrays | .[] | strings)] | .[]' \
+      <<<"$payload") || hard "unreadable $tool input"
+    while IFS= read -r p; do
+      [ -n "$p" ] || continue
+      within "$(abs "$p")" read || soft "reading outside the working directory is not allowed: $p"
+    done <<<"$paths"
+    allow ;;
+  submit_and_exit) allow ;;
+  editor)
+    [ "${GUARD_MODE:-read}" = write ] || soft "this is a read-only task: files cannot be changed"
+    p=$(jq -er '.tool_call.input.path | strings' <<<"$payload") || soft "an edit needs a path"
+    within "$(abs "$p")" write || soft "edits are allowed only inside $root, not $p"
+    allow ;;
+  run_commands)
+    # The input comes in several shapes: {"commands":[…]}, a string, an array,
+    # or {command,args} / {command} / {cmd}. Each becomes one line.
+    cmds=$(jq -r '.tool_call.input
+      | if type == "object" and has("commands") then (.commands | if type == "array" then .[] else . end)
+        elif type == "array" then .[] else . end
+      | if type == "string" then .
+        elif type == "object" and (has("command") or has("cmd"))
+          then ((.command // .cmd) + ((.args // []) | map(" " + tostring) | join("")))
+        else error("shape") end' <<<"$payload") || hard "unrecognised run_commands input"
+    [ -n "$cmds" ] || soft "empty command"
+    while IFS= read -r c; do
+      # No operators, substitutions or escapes: one plain command at a time,
+      # so the prefix check below sees the whole of what runs.
+      [[ $c == *[\;\&\|\<\>\`\$\(\)\\\{\}]* ]] && soft "shell operators are not allowed (run one plain command; use env -C DIR CMD for another directory): $c"
+      ok=0
+      while IFS= read -r pre; do
+        [ -n "$pre" ] || continue
+        [[ $c == "$pre" || $c == "$pre "* ]] && { ok=1; break; }
+      done <<<"${GUARD_ALLOW:-}"
+      [ $ok = 1 ] || soft "not an allowed command: $c"
+      # A permitted command can still be pointed elsewhere (grep -r x /home,
+      # git -C /other). Any word that names a path outside the working
+      # directory, absolute, from ~ or climbing with .., is refused.
+      read -ra words <<<"$c"
+      for w in "${words[@]}"; do
+        w=${w#*=} w=${w//\"/} w=${w//\'/}
+        # An option glued to its path: -f/etc/x, -I/usr/include.
+        [[ $w =~ ^-[A-Za-z](/.*)$ ]] && w=${BASH_REMATCH[1]}
+        case $w in
+          /* | "~"* | *..*)
+            [[ $w == "~"* ]] && w=$HOME${w#"~"}
+            within "$(abs "$w")" read || soft "commands may not reach outside the working directory: $c" ;;
+        esac
+      done
+    done <<<"$cmds"
+    allow ;;
+  *) soft "the tool $tool is not allowed in this task" ;;
+esac
