@@ -1,6 +1,6 @@
 {
   "name": "cline-task",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Offload bounded coding tasks and fleet code reviews to the Cline CLI on OpenRouter models, headless in a git worktree behind a guard hook, and read the result from git.",
   "author": { "name": "kanylbullen" },
   "repository": "https://github.com/kanylbullen/cline-task",

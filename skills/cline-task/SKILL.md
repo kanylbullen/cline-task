@@ -80,6 +80,7 @@ ${CLAUDE_PLUGIN_ROOT}/bin/cline-task -r /abs/path/to/repo -b origin/main -w -a "
 | 4 | denied, or `MISSING COMMAND` | the answer may be incomplete; rerun with the right `-a` |
 | 5 | empty answer | rerun or rephrase |
 | 6 | read task changed files | inspect the kept worktree |
+| 8 | agent changed the git metadata | do not run git in that directory; tell the user, who inspects it by hand. The `clean up:` line deletes it without git |
 | 124 | time limit | raise `-t` or split the task |
 
 **The receipt is git, not the agent's answer.** For a write task, read the diff in the worktree

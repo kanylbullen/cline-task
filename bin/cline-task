@@ -23,7 +23,7 @@
 set -uo pipefail
 export LC_NUMERIC=C # dollars are printed and parsed with a decimal point
 
-VERSION=0.1.0
+VERSION=0.1.1
 
 here=$(cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd -P)
 GUARD=$here/../lib/guard
@@ -218,7 +218,7 @@ Output: the answer and the git receipt on stdout; the JSON events, the prompt, t
 and cline's own logs in $CLINE_TASK_HOME/<run>/ (default ${XDG_CACHE_HOME:-~/.cache}/cline-task).
 Exit codes: 0 ok · 2 bad invocation, setup failure or budget spent, the agent never ran
             3 cline error or no result · 4 something was denied or missing · 5 empty answer
-            6 a read task changed files · 124 time limit
+            6 a read task changed files · 8 the agent changed git metadata · 124 time limit
 
 Settings: CLINE_TASK_MODEL, CLINE_TASK_BUDGET (dollars per 24 hours), CLINE_TASK_WORKTREES
           (default ~/worktrees), CLINE_TASK_HOME, CLINE_TASK_KEY_FILE (default
@@ -455,8 +455,34 @@ fi
 
 # git as cline-task itself runs it in the tree: no fsmonitor, hooks or
 # untracked cache from the repository's config, so nothing the tree's config
-# names gets executed.
-sgit() { git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.untrackedCache=false "$@"; }
+# names gets executed. The repository is pinned to the one found before the
+# run: left to itself, git would find it through <worktree>/.git, an ordinary
+# file a permitted command could rewrite to point at a git directory whose
+# config (filter drivers and the like) git would then run. The guard denies
+# edits under .git, but not what an allowed command writes.
+pin_dir="" pin_top="" pin_common=""
+sgit() {
+  GIT_DIR=$pin_dir GIT_WORK_TREE=$pin_top \
+    git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.untrackedCache=false "$@"
+}
+# A fingerprint of the git metadata the receipt depends on: what <top>/.git is
+# (and says, if it is a file), and the config, commondir, attributes and hooks
+# of the pinned and the shared git directory. If the agent changed any of it,
+# nothing is run through git after the run (exit 8).
+git_meta() (
+  if [ -L "$pin_top/.git" ]; then printf 'link %s\n' "$(readlink -- "$pin_top/.git")"
+  elif [ -f "$pin_top/.git" ]; then printf 'file '; cat -- "$pin_top/.git"
+  elif [ -d "$pin_top/.git" ]; then echo dir
+  else echo none
+  fi
+  for d in "$pin_dir" "$pin_common"; do
+    [ -n "$d" ] || continue
+    for f in config config.worktree commondir gitdir info/attributes; do
+      if [ -e "$d/$f" ] || [ -L "$d/$f" ]; then printf '%s ' "$f"; cksum <"$d/$f" 2>&1; fi
+    done
+    [ -d "$d/hooks" ] && find "$d/hooks" -type f -exec cksum {} + 2>&1 | LC_ALL=C sort
+  done
+)
 # A hash of the whole working tree, untracked files included, through a scratch
 # copy of the index so the real one is never touched. The blobs it hashes go in
 # an object directory of the run's own, not the repository's.
@@ -468,7 +494,13 @@ tree_state() (
   cp -- "$idx" "$tmp" 2>/dev/null || rm -f -- "$tmp"
   GIT_INDEX_FILE=$tmp sgit add -A >/dev/null 2>&1 && GIT_INDEX_FILE=$tmp sgit write-tree
 )
+meta_before=""
 if [ $is_git = 1 ]; then
+  pin_dir=$(git -C "$dir" rev-parse --absolute-git-dir 2>/dev/null) &&
+    pin_top=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null) &&
+    pin_common=$(cd "$dir" && cd "$(git rev-parse --git-common-dir)" && pwd -P) &&
+    [ -n "$pin_dir" ] && [ -n "$pin_top" ] || die "cannot find the git directory of $dir"
+  meta_before=$(git_meta)
   objects=$(cd "$dir" && realpath -m -- "$(sgit rev-parse --git-path objects)")
   export GIT_OBJECT_DIRECTORY=$logdir/objects GIT_ALTERNATE_OBJECT_DIRECTORIES=$objects
   mkdir -p "$GIT_OBJECT_DIRECTORY"
@@ -633,20 +665,25 @@ missing=$(grep -oE 'MISSING COMMAND:[*_ ]*[^*_].*' <<<"$response" | sed -E 's/^M
 [ -n "$missing" ] && denied="${denied:+$denied; }missing command: $missing"
 
 # --- the git receipt ------------------------------------------------------------------
-changed=0 receipt=""
-if [ $is_git = 1 ]; then
-  head_now=$(sgit -C "$dir" rev-parse -q --verify HEAD 2>/dev/null || true)
+changed=0 receipt="" meta_changed=0
+if [ $is_git = 1 ] && [ "$(git_meta)" != "$meta_before" ]; then
+  changed=1 meta_changed=1
+  receipt="the agent changed the git metadata (the .git file, a git config, commondir, info/attributes or hooks)."$'\n'
+  receipt+="Nothing in $dir was run through git after the run. Inspect it by hand, and do not run git there:"$'\n'
+  receipt+="the changed metadata may make git run commands of the agent's choosing."$'\n'
+elif [ $is_git = 1 ]; then
+  head_now=$(sgit rev-parse -q --verify HEAD 2>/dev/null || true)
   after=$(tree_state "$dir")
   if [ "$head_now" != "$base_sha" ]; then
     changed=1
-    receipt+="commits since ${base_sha:0:10}:"$'\n'"$(sgit -C "$dir" log --oneline "${base_sha:+$base_sha..}HEAD")"$'\n'
+    receipt+="commits since ${base_sha:0:10}:"$'\n'"$(sgit log --oneline "${base_sha:+$base_sha..}HEAD")"$'\n'
   fi
   if [ -z "$before" ] || [ -z "$after" ]; then
     changed=1
     receipt+="could not read the working tree's state, so it counts as changed — check $dir by hand"$'\n'
   elif [ "$after" != "$before" ]; then
     changed=1
-    receipt+="files changed during the run:"$'\n'"$(sgit -C "$dir" diff --stat "$before" "$after")"$'\n'
+    receipt+="files changed during the run:"$'\n'"$(sgit diff --no-ext-diff --no-textconv --stat "$before" "$after")"$'\n'
   fi
   [ $changed = 0 ] && receipt="no changes"$'\n'
 else
@@ -663,7 +700,11 @@ if [ $wt = 1 ] && [ $write = 0 ]; then
 elif [ -n "$branch" ]; then
   where+="  (branch $branch)"
 fi
-if [ -n "$branch" ]; then
+if [ $meta_changed = 1 ] && [ $wt = 1 ]; then
+  # `git worktree remove` would look inside the tree; delete it and let git forget it.
+  printf -v cleanup 'rm -rf -- %q && git -C %q worktree prune' "$dir" "$repo"
+  [ -n "$branch" ] && printf -v cleanup '%s && git -C %q branch -D %q' "$cleanup" "$repo" "$branch"
+elif [ -n "$branch" ]; then
   printf -v cleanup 'git -C %q worktree remove %q && git -C %q branch -D %q' "$repo" "$dir" "$repo" "$branch"
 elif [ $wt = 1 ] && [ -d "$dir" ]; then
   printf -v cleanup 'git -C %q worktree remove --force %q' "$repo" "$dir"
@@ -676,6 +717,7 @@ if [ $rc = 124 ] || { [ $elapsed -ge $secs ] && [ "$finish" != completed ]; }; t
 elif [ -n "$hard_stop" ]; then code=3 why="the guard stopped the run: $hard_stop"
 elif [ -z "$result" ]; then code=3 why="no result from cline (exit $rc${err:+: $err}; see stderr)"
 elif [ "$finish" != completed ]; then code=3 why="cline finished with \"$finish\"${err:+: $err}"
+elif [ $meta_changed = 1 ]; then code=8 why="the agent changed the git metadata in $dir — nothing was run through git there; inspect it by hand"
 elif [ $write = 0 ] && [ $changed = 1 ]; then code=6 why="the read task changed files in $dir"
 elif [ -n "$denied" ]; then code=4 why="denied: $denied — the answer may be incomplete"
 elif [ -z "${response//[[:space:]]/}" ]; then code=5 why="empty answer"

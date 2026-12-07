@@ -15,7 +15,7 @@
 set -uo pipefail
 export LC_NUMERIC=C # dollars are printed and parsed with a decimal point
 
-VERSION=0.1.0
+VERSION=0.1.1
 CORE_LENSES=(correctness security-abuse architecture code-quality-conventions simplicity-scope)
 ALL_LENSES=("${CORE_LENSES[@]}" product-ux-accessibility performance-reliability testing-strategy
   telemetry-observability api-compatibility documentation-dx)

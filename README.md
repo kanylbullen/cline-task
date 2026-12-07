@@ -226,6 +226,15 @@ found that a file read in another input shape, a symlink in the tree, an edit to
 above. On the whole tree the two Opus lenses at high effort ran into the 20-minute limit and cost
 $2.40–2.70 each: review a diff with `-d` where you can.
 
+**The receipt's own git, found in a security audit of agy-task (2026-12-07).** cline-task hashes the
+tree with git, as you and outside the guard, after the run. git finds the repository through
+`<worktree>/.git`, an ordinary file. The guard denies edits under `.git`, but a permitted command can
+still rewrite that file to point at a git directory whose config names a filter driver, and
+`git add -A` then runs the driver; `-c core.fsmonitor=false` does not stop it. With a fake cline,
+0.1.0 ran it for a write task and a read task alike. Since 0.1.1 the receipt is pinned to the git
+directory found before the run, and if the git metadata changed (the `.git` file, a git config,
+`commondir`, `info/attributes` or a hook) no git runs there at all: the exit code is 8.
+
 ## Money
 
 Each run is paid for, and each receipt says what it cost.
@@ -320,6 +329,7 @@ Exit codes of cline-task:
 | 4 | something was denied, or the agent reported a `MISSING COMMAND` |
 | 5 | empty answer |
 | 6 | a read task changed files (the worktree is kept) |
+| 8 | the agent changed the git metadata (`.git` file, git config, hooks); nothing was run through git afterwards. Inspect the directory without running git in it |
 | 124 | time limit |
 
 cline-review exits 0 when every lens and the aggregation answered, 2 on a bad invocation or a review
